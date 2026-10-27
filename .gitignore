@@ -40,7 +40,5 @@ keystore.properties
 .kotlin/
 attachments/
 
-# Workflows (requires workflow scope on GitHub token)
-.github/workflows/
 
 

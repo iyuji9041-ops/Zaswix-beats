@@ -2,12 +2,15 @@
   <img src="docs/square.png" width="112" alt="">
 </p>
 
-<h1 align="center">Square</h1
+<h1 align="center">Square (Zaswix beats)</h1>
 
 <p align="center">
   An unofficial Android music client for Spotify Premium and YouTube Music,
   built in Liquid Glass.
 </p>
+
+> [!NOTE]
+> **Credits & Acknowledgements:** This application is based on [Square](https://github.com/Lelonio/Square) created by [Lelonio](https://github.com/Lelonio). Full credit for the original design, architecture, and code belongs to the original author and contributors under the [GNU General Public License v3.0](LICENSE).
 
 <p align="center">
   <a href="https://github.com/Lelonio/Square/releases/latest"><img src="https://img.shields.io/github/v/release/Lelonio/Square?label=release" alt="Latest release"></a>
@@ -188,6 +191,7 @@ development on [Ko-fi](https://ko-fi.com/lelonio).
 
 | Project | Licence | How it is used |
 | --- | --- | --- |
+| [Square](https://github.com/Lelonio/Square) by [Lelonio](https://github.com/Lelonio) | GPL-3.0 | The upstream project and original codebase. |
 | [librespot](https://github.com/librespot-org/librespot) | MIT | The Spotify engine. `librespot-core`, `librespot-playback` and `librespot-connect` are vendored with local patches. |
 | [Spotify Web Playback SDK](https://developer.spotify.com/documentation/web-playback-sdk) | Spotify Developer Terms | Playback for accounts Spotify refuses audio keys, through the listener's own developer app. |
 | [Metrolist](https://github.com/mostafaalagamy/Metrolist) | GPL-3.0 | Its InnerTube client, vendored as [`innertube/`](innertube/), because it is published nowhere else. Powers the signed-in YouTube Music library. |
