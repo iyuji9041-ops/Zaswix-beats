@@ -61,5 +61,6 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          name: "${{ github.ref_name }} - Zaswix beats (based on Square by Lelonio)"
           generate_release_notes: true
           files: app/build/outputs/apk/release/*.apk
