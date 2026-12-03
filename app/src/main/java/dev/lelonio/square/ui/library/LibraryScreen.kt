@@ -1,5 +1,6 @@
 package dev.lelonio.square.ui.library
 
+import dev.lelonio.square.ui.components.glassMenuTrigger
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.annotation.StringRes
@@ -10,6 +11,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -47,6 +50,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import dev.lelonio.square.ui.components.horizontalEdgeFade
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -71,8 +77,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.boundsInRoot
 import dev.lelonio.square.ui.components.CHOICE_MENU_WIDTH
-import dev.lelonio.square.ui.components.GlassChoiceItem
-import dev.lelonio.square.ui.components.GlassMenuRule
 import dev.lelonio.square.ui.components.GlassChoiceMenu
 import dev.lelonio.square.ui.glass.backdrop.backdrops.layerBackdrop
 import dev.lelonio.square.ui.glass.backdrop.backdrops.rememberCombinedBackdrop
@@ -227,8 +231,8 @@ fun LibraryScreen(
                 order = it
                 view.order = it.key
             }
-            var sortAnchor by remember { mutableStateOf(androidx.compose.ui.unit.IntOffset.Zero) }
-            val density = androidx.compose.ui.platform.LocalDensity.current
+            var sortAnchor by remember { mutableStateOf(androidx.compose.ui.unit.IntRect.Zero) }
+            val sortTrigger = dev.lelonio.square.ui.components.rememberGlassMenuTrigger()
 
             val artistItems = remember(artists) {
                 artists.map { artist ->
@@ -316,6 +320,22 @@ fun LibraryScreen(
                 // the list instead, as the first thing in it.
                 val sideways = androidx.compose.ui.platform.LocalConfiguration.current.orientation ==
                     android.content.res.Configuration.ORIENTATION_LANDSCAPE
+                // The order, a disc at the end of the filter chips, the size of
+                // the header's buttons: upstream's GlassPullDownButton, which
+                // the sort menu grows out of. The order chosen is ticked in it.
+                val sortButton: @Composable (Modifier) -> Unit = { buttonModifier ->
+                    dev.lelonio.square.ui.components.GlassPullDownButton(
+                        icon = PhosphorIcons.Regular.ArrowsDownUp,
+                        semanticLabel = stringResource(R.string.sort) + ": " + stringResource(order.label),
+                        onOpen = { sortOpen = true },
+                        onAnchor = { sortAnchor = it },
+                        backdrop = backdrop,
+                        trigger = sortTrigger,
+                        ink = Ink,
+                        buttonSize = 42.dp,
+                        modifier = buttonModifier,
+                    )
+                }
                 val heading: @Composable () -> Unit = {
                     Header(
                         count = playlists.size,
@@ -331,14 +351,14 @@ fun LibraryScreen(
                         },
                         onOrder = { onOrderChosen(it) },
                         onFilter = { filter = it },
-                        onSort = { sortOpen = true },
-                        onSortAnchor = { sortAnchor = it },
+                        sort = { sortButton(Modifier.padding(end = 20.dp)) },
                         canEdit = canEdit,
                         onCreatePlaylist = onCreatePlaylist,
                         onOpenRecap = if (listeningEvents != null) ({ recapOpen = true }) else null,
                     )
                 }
                 if (!sideways) heading()
+
 
                 val listPadding = PaddingValues(
                     start = 20.dp,
@@ -358,6 +378,7 @@ fun LibraryScreen(
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                         modifier = Modifier
                             .fillMaxSize()
+                            .topFade { scrolledAway(gridState.firstVisibleItemIndex, gridState.firstVisibleItemScrollOffset) }
                             .nestedScroll(listBackdropFreeze.connection)
                             .layerBackdrop(
                                 listBackdrop,
@@ -374,6 +395,7 @@ fun LibraryScreen(
                                 query = query,
                                 onQuery = { query = it },
                                 placeholder = stringResource(R.string.search_library),
+                                backdrop = backdrop,
                                 modifier = Modifier.padding(bottom = 4.dp),
                             )
                         }
@@ -417,6 +439,7 @@ fun LibraryScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                         modifier = Modifier
                             .fillMaxSize()
+                            .topFade { scrolledAway(listState.firstVisibleItemIndex, listState.firstVisibleItemScrollOffset) }
                             .nestedScroll(listBackdropFreeze.connection)
                             .layerBackdrop(
                                 listBackdrop,
@@ -431,11 +454,8 @@ fun LibraryScreen(
                                 query = query,
                                 onQuery = { query = it },
                                 placeholder = stringResource(R.string.search_library),
-                                modifier = Modifier.padding(
-                                    start = 20.dp,
-                                    end = 20.dp,
-                                    bottom = 6.dp,
-                                ),
+                                backdrop = backdrop,
+                                modifier = Modifier.padding(bottom = 6.dp),
                             )
                         }
 
@@ -479,31 +499,36 @@ fun LibraryScreen(
             // the one surface on screen that says so.
             GlassChoiceMenu(
                 visible = sortOpen,
-                anchor = sortAnchor.leftOf(density),
+                anchor = sortAnchor,
                 backdrop = rememberCombinedBackdrop(backdrop, listBackdrop),
                 onDismiss = { sortOpen = false },
+                trigger = sortTrigger,
+                // "Aperte di recente" and its tick do not fit in 200.
+                width = 240.dp,
             ) {
                 Order.entries.forEach { entry ->
-                    GlassChoiceItem(
+                    dev.lelonio.square.ui.components.GlassMenuItem(
                         stringResource(entry.label),
                         selected = entry == order,
-                    ) {
-                        sortOpen = false
-                        onOrderChosen(entry)
-                    }
+                        onClick = {
+                            sortOpen = false
+                            onOrderChosen(entry)
+                        },
+                    )
                 }
-                GlassMenuRule()
+                dev.lelonio.square.ui.components.GlassMenuDivider()
 
                 // Deliberately leaves the menu open: the direction is the one
                 // choice people flip back and forth to compare, and reopening
                 // for each flip makes a sort feel heavy.
-                GlassChoiceItem(
+                dev.lelonio.square.ui.components.GlassMenuItem(
                     stringResource(R.string.sort_descending),
                     selected = descending,
-                ) {
-                    descending = !descending
-                    view.descending = descending
-                }
+                    onClick = {
+                        descending = !descending
+                        view.descending = descending
+                    },
+                )
             }
             }
             }
@@ -513,16 +538,6 @@ fun LibraryScreen(
 }
 
 /** Where a menu hanging off the sort button's right edge goes. */
-private fun androidx.compose.ui.unit.IntOffset.leftOf(
-    density: androidx.compose.ui.unit.Density,
-): androidx.compose.ui.unit.IntOffset {
-    val width = with(density) {
-        CHOICE_MENU_WIDTH.roundToPx()
-    }
-    val gap = with(density) { 8.dp.roundToPx() }
-    return androidx.compose.ui.unit.IntOffset((x - width + gap).coerceAtLeast(gap), y + gap)
-}
-
 /**
  * Opens whatever the tile stands for.
  *
@@ -553,8 +568,8 @@ private fun Header(
     onLayout: (Layout) -> Unit,
     onOrder: (Order) -> Unit,
     onFilter: (Filter) -> Unit,
-    onSort: () -> Unit,
-    onSortAnchor: (androidx.compose.ui.unit.IntOffset) -> Unit,
+    /** The sort, at the end of the chips' row. */
+    sort: @Composable () -> Unit,
     canEdit: Boolean,
     onCreatePlaylist: () -> Unit,
     onOpenRecap: (() -> Unit)? = null,
@@ -564,75 +579,95 @@ private fun Header(
             .fillMaxWidth()
             .padding(top = topPadding),
     ) {
+        // Laid out as every main tab's heading is (see TabHeader): the title
+        // in the wordmark's letters where the wordmark stands on the home
+        // page, the count over it where the account is there.
         Row(
             Modifier
                 .fillMaxWidth()
-                .padding(start = 24.dp, end = 20.dp, top = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(start = 24.dp, end = 20.dp, top = 18.dp),
+            verticalAlignment = Alignment.Bottom,
         ) {
             Column(Modifier.weight(1f)) {
-                Text(stringResource(R.string.library), style = MaterialTheme.typography.displayLarge)
                 // Counting whatever the chips are showing, and saying so: the
                 // same number labelled "playlists" under the albums chip is a
                 // line that contradicts the screen it sits on.
                 Text(
                     stringResource(filter.count, count),
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.labelLarge,
                     color = InkDim,
                 )
-            }
-
-            if (onOpenRecap != null) {
-                LiquidButton(
-                    onClick = onOpenRecap, backdrop = backdrop,
-                    modifier = Modifier.padding(end = 8.dp).size(42.dp),
-                    contentHeight = 42.dp, contentPadding = 0.dp,
+                Box(
+                    Modifier
+                        .padding(top = 10.dp)
+                        .height(44.dp),
+                    contentAlignment = Alignment.CenterStart,
                 ) {
-                    Icon(PhosphorIcons.Regular.ChartBar,
-                        contentDescription = stringResource(R.string.recap_title),
-                        tint = Ink, modifier = Modifier.size(20.dp))
-                }
-            }
-
-            // Only where a playlist can actually be made: on a source with no
-            // account signed in, a plus that always failed would be worse than
-            // no plus at all.
-            if (canEdit) {
-                LiquidButton(
-                    onClick = onCreatePlaylist,
-                    backdrop = backdrop,
-                    modifier = Modifier
-                        .padding(end = 8.dp)
-                        .size(42.dp),
-                    contentHeight = 42.dp,
-                    contentPadding = 0.dp,
-                ) {
-                    Icon(
-                        PhosphorIcons.Regular.Plus,
-                        contentDescription = stringResource(R.string.new_playlist),
-                        tint = Ink,
-                        modifier = Modifier.size(20.dp),
+                    dev.lelonio.square.ui.components.SquareTitle(
+                        stringResource(R.string.library),
+                        height = dev.lelonio.square.ui.components.TITLE_HEIGHT,
+                        modifier = Modifier.offset(y = -dev.lelonio.square.ui.components.TITLE_HEIGHT * 0.15f),
                     )
                 }
             }
 
-            // One button that swaps between the two arrangements rather than a
-            // pair of them: with two options, a toggle showing the *other* one
-            // is both smaller and unambiguous.
-            LiquidButton(
-                onClick = { onLayout(if (layout == Layout.GRID) Layout.LIST else Layout.GRID) },
-                backdrop = backdrop,
-                modifier = Modifier.size(42.dp),
-                contentHeight = 42.dp,
-                contentPadding = 0.dp,
-            ) {
-                Icon(
-                    if (layout == Layout.GRID) PhosphorIcons.Regular.ListBullets
-                    else PhosphorIcons.Regular.SquaresFour,
-                    contentDescription = stringResource(R.string.change_layout),
-                    tint = Ink,
-                    modifier = Modifier.size(20.dp),
-                )
+            // Upstream's blend group: a pressed button swells into its
+            // neighbour and the two melt like drops.
+            dev.lelonio.square.ui.glass.GlassBlendGroup(backdrop = backdrop) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (onOpenRecap != null) {
+                        LiquidButton(
+                            onClick = onOpenRecap, backdrop = backdrop,
+                            modifier = Modifier.padding(end = 8.dp).size(42.dp),
+                            contentHeight = 42.dp, contentPadding = 0.dp,
+                        ) {
+                            Icon(PhosphorIcons.Regular.ChartBar,
+                                contentDescription = stringResource(R.string.recap_title),
+                                tint = Ink, modifier = Modifier.size(20.dp))
+                        }
+                    }
+
+                    // Only where a playlist can actually be made: on a source with no
+                    // account signed in, a plus that always failed would be worse than
+                    // no plus at all.
+                    if (canEdit) {
+                        LiquidButton(
+                            onClick = onCreatePlaylist,
+                            backdrop = backdrop,
+                            modifier = Modifier
+                                .padding(end = 8.dp)
+                                .size(42.dp),
+                            contentHeight = 42.dp,
+                            contentPadding = 0.dp,
+                        ) {
+                            Icon(
+                                PhosphorIcons.Regular.Plus,
+                                contentDescription = stringResource(R.string.new_playlist),
+                                tint = Ink,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
+
+                    // One button that swaps between the two arrangements rather than a
+                    // pair of them: with two options, a toggle showing the *other* one
+                    // is both smaller and unambiguous.
+                    LiquidButton(
+                        onClick = { onLayout(if (layout == Layout.GRID) Layout.LIST else Layout.GRID) },
+                        backdrop = backdrop,
+                        modifier = Modifier.size(42.dp),
+                        contentHeight = 42.dp,
+                        contentPadding = 0.dp,
+                    ) {
+                        Icon(
+                            if (layout == Layout.GRID) PhosphorIcons.Regular.ListBullets
+                            else PhosphorIcons.Regular.SquaresFour,
+                            contentDescription = stringResource(R.string.change_layout),
+                            tint = Ink,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+            }
             }
         }
 
@@ -645,56 +680,28 @@ private fun Header(
                 .padding(top = 14.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            // Scrolled sideways rather than squeezed, edge to edge.
+            // Scrolled sideways rather than squeezed, edge to edge, and fading
+            // out where it runs on under the sort button (#166).
+            val chipsScroll = rememberScrollState()
             Row(
                 Modifier
                     .weight(1f)
-                    .horizontalScroll(rememberScrollState())
+                    .then(dev.lelonio.square.ui.components.SideScrollNoBack)
+                    .horizontalEdgeFade(chipsScroll)
+                    .horizontalScroll(chipsScroll)
                     .padding(horizontal = 20.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
             Filter.entries.filter { it != Filter.PODCASTS || hasPodcasts }.forEach { entry ->
                 dev.lelonio.square.ui.components.FilterChip(
+                backdrop = backdrop,
                     label = stringResource(entry.label),
                     selected = entry == filter,
                     onClick = { onFilter(entry) },
                 )
             }
             }
-        }
-
-        // The order, named, just above what it orders: read with the list
-        // rather than hunted for among the buttons, and out of the chips' way.
-        Row(
-            Modifier
-                .padding(start = 14.dp, top = 2.dp, bottom = 4.dp)
-                .clip(RoundedCornerShape(50))
-                .clickable(onClick = onSort)
-                .onGloballyPositioned {
-                    val bounds = it.boundsInRoot()
-                    onSortAnchor(
-                        androidx.compose.ui.unit.IntOffset(
-                            bounds.right.toInt(),
-                            bounds.bottom.toInt(),
-                        ),
-                    )
-                }
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                PhosphorIcons.Regular.ArrowsDownUp,
-                contentDescription = stringResource(R.string.sort),
-                tint = InkDim,
-                modifier = Modifier.size(16.dp),
-            )
-            Text(
-                stringResource(order.label),
-                style = MaterialTheme.typography.labelLarge,
-                color = InkDim,
-            )
-
+            sort()
         }
     }
 }
@@ -880,3 +887,35 @@ private fun Modifier.bleed(horizontal: androidx.compose.ui.unit.Dp): Modifier =
         )
         layout(constraints.maxWidth, placeable.height) { placeable.place(-extra, 0) }
     }
+
+/**
+ * How far the list has gone under the header, 0 at the top and 1 once it has
+ * scrolled [FADE_DISTANCE_PX]: the home page's measure.
+ */
+private fun scrolledAway(index: Int, offset: Int): Float =
+    if (index > 0) 1f else (offset / FADE_DISTANCE_PX).coerceIn(0f, 1f)
+
+/**
+ * The list fading out as it passes under the chips, as the home page's does:
+ * a mask over its top [FADE_FRACTION], coming in as it scrolls. Read while
+ * drawing, so the scroll does not recompose the page.
+ */
+private fun Modifier.topFade(amount: () -> Float): Modifier = this
+    .graphicsLayer(compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.Offscreen)
+    .drawWithContent {
+        drawContent()
+        val a = amount()
+        if (a > 0.01f) {
+            drawRect(
+                brush = androidx.compose.ui.graphics.Brush.verticalGradient(
+                    0f to Color.Transparent,
+                    (FADE_FRACTION * a) to Color.Black,
+                ),
+                blendMode = androidx.compose.ui.graphics.BlendMode.DstIn,
+            )
+        }
+    }
+
+/** The home page's: the fade's depth as a share of the list, and how soon it comes in. */
+private const val FADE_FRACTION = 0.045f
+private const val FADE_DISTANCE_PX = 140f

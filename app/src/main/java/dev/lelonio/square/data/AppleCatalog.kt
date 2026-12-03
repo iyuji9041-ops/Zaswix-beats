@@ -41,6 +41,9 @@ object AppleCatalog {
     private const val SITE = "https://beta.music.apple.com"
     private const val API = "https://amp-api.music.apple.com/v1/catalog"
 
+    /** Where a moving picture is looked for when the phone's own storefront has none. */
+    private const val FALLBACK_STOREFRONT = "us"
+
     private val client by lazy {
         OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -84,11 +87,6 @@ object AppleCatalog {
             "apple-catalog-v7",
             android.content.Context.MODE_PRIVATE,
         )
-        // Stored weakly: this object lives for the process lifetime and must not
-        // hold a strong reference to anything from a Context chain.
-        connectivityRef = java.lang.ref.WeakReference(
-            context.applicationContext.getSystemService(android.net.ConnectivityManager::class.java),
-        )
     }
 
 
@@ -115,32 +113,13 @@ object AppleCatalog {
      * none", and caching the first would keep the picture away for the rest of
      * the run.
      *
-     * Also gated on the connection being unmetered (Wi-Fi or ethernet). Apple's
-     * catalogue exists to enrich the visual experience — the app works correctly
-     * without it — and reaching out for large editorial photos over mobile data
-     * is not a trade the listener has agreed to. A cached answer is always used
-     * regardless of connection type; only a live lookup is skipped.
+     * On mobile data as on Wi-Fi. It was kept for Wi-Fi alone, and the
+     * moving covers and portraits then never appeared away from home, which is
+     * where they were asked for.
      */
-    private fun mayAsk(): Boolean {
-        if (dev.lelonio.square.playback.OfflineMode.active.value) return false
-        // Check metered status via the connectivity service.
-        val connectivity = connectivityRef?.get()
-        if (connectivity != null) {
-            val caps = connectivity.activeNetwork
-                ?.let(connectivity::getNetworkCapabilities)
-            // If we cannot determine the connection type, err on the side of
-            // caution and allow the request (same behaviour as before this check).
-            if (caps != null &&
-                !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
-            ) {
-                return false
-            }
-        }
-        return true
-    }
+    private fun mayAsk(): Boolean =
+        !dev.lelonio.square.playback.OfflineMode.active.value
 
-    /** Held weakly so AppleCatalog (an object) does not leak a Context. */
-    private var connectivityRef: java.lang.ref.WeakReference<android.net.ConnectivityManager>? = null
 
 
     private fun remember(key: String, value: String) {
@@ -221,6 +200,15 @@ object AppleCatalog {
         val origin: String? = null,
         /** Their name, drawn. White on transparent, meant to sit over the photo. */
         val logoUrl: String?,
+        /**
+         * The artist's own moving portrait, square, played muted behind the
+         * page's header over [heroUrl] (an HLS stream). Filed by Apple for a
+         * few artists only, and only on the artist's own entry, not in a
+         * search; null for everyone else, who keep the still.
+         */
+        val motionUrl: String? = null,
+        /** The same, wide (16:9), for a screen wider than it is tall. */
+        val motionWideUrl: String? = null,
     )
 
     /**
@@ -233,7 +221,9 @@ object AppleCatalog {
      */
     suspend fun artist(name: String, storefront: String = storefront()): Artist? {
         if (name.isBlank()) return null
-        val key = "artist $storefront/${name.lowercase()}"
+        // "artist2": entries kept before the moving portraits were read have
+        // none, and would have kept a page still for a month.
+        val key = "artist2 $storefront/${name.lowercase()}"
         synchronized(cache) { if (cache.containsKey(key)) return cache[key] as Artist? }
 
         remembered(key)?.let { row ->
@@ -242,12 +232,17 @@ object AppleCatalog {
             return kept
         }
 
-        if (!mayAsk()) return null
+        if (dev.lelonio.square.playback.OfflineMode.active.value) return null
 
-        val found = ask(name) { lookUpArtist(name, storefront) }
+        val (found, failed) = withMotionFrom(
+            storefront,
+            lookUp = { front -> ask(name) { lookUpArtist(name, front) } },
+            motion = { it.motionUrl },
+            merge = { here, there -> here.copy(motionUrl = there.motionUrl, motionWideUrl = there.motionWideUrl) },
+        )
 
         found?.let { runCatching { remember(key, json.encodeToString(it)) } }
-        synchronized(cache) { cache[key] = found }
+        if (!failed) synchronized(cache) { cache[key] = found }
         return found
     }
 
@@ -271,17 +266,32 @@ object AppleCatalog {
         synchronized(cache) { if (cache.containsKey(key)) return cache[key] as Album? }
 
         remembered(key)?.let { row ->
+            // Filed before the editorial pictures were asked for as WebP.
             val kept = runCatching { json.decodeFromString<Album>(row) }.getOrNull()
+                ?.let {
+                    // And without the generated portrait; see tall().
+                    val generated = it.heroUrl?.contains(SUPER_HERO_CROP) == true
+                    it.copy(
+                        heroUrl = if (generated) null else it.heroUrl?.let(::asWebp),
+                        heroAspect = if (generated) null else it.heroAspect,
+                        coverUrl = it.coverUrl?.let(::asWebp),
+                    )
+                }
             synchronized(cache) { cache[key] = kept }
             return kept
         }
 
         if (!mayAsk()) return null
 
-        val found = ask(name) { lookUpAlbum(name, artist, storefront) }
+        val (found, failed) = withMotionFrom(
+            storefront,
+            lookUp = { front -> ask(name) { lookUpAlbum(name, artist, front) } },
+            motion = { it.motionUrl },
+            merge = { here, there -> here.copy(motionUrl = there.motionUrl) },
+        )
 
         found?.let { runCatching { remember(key, json.encodeToString(it)) } }
-        synchronized(cache) { cache[key] = found }
+        if (!failed) synchronized(cache) { cache[key] = found }
         return found
     }
 
@@ -432,6 +442,15 @@ object AppleCatalog {
 
         val attributes = match.jsonObject["attributes"]?.jsonObject ?: return null
         val editorial = attributes["editorialArtwork"]?.jsonObject
+        // The moving portraits are on the artist's own entry only.
+        val videos = match.jsonObject["id"]?.jsonPrimitive?.content?.let { artistVideos(it, storefront) }
+        val squareVideo = videos?.let { v ->
+            listOf("motionArtistSquare1x1", "motionArtistFullscreen16x9", "motionArtistWide16x9")
+                .firstNotNullOfOrNull { v[it]?.jsonObject }
+        }
+        val wideVideo = videos?.let { v ->
+            listOf("motionArtistWide16x9", "motionArtistFullscreen16x9").firstNotNullOfOrNull { v[it]?.jsonObject }
+        }
 
         // The identity portrait rather than one of the wide banners: this is a
         // phone, the header is taller than it is wide, and cropping a 4:1 banner
@@ -461,7 +480,8 @@ object AppleCatalog {
             ?: editorial?.get("staticDetailTall")?.jsonObject
             ?: attributes["artwork"]?.jsonObject
             ?: editorial?.get("subscriptionHero")?.jsonObject
-        val hero = heroArt?.template()
+        // With no still portrait at all, the frame the moving one opens on.
+        val hero = heroArt?.template() ?: squareVideo?.get("previewFrame")?.jsonObject?.template()
 
         // The colour, though, comes off the identity picture where there is
         // one. The tall portrait carries the colour of its own padding — white,
@@ -473,8 +493,10 @@ object AppleCatalog {
         val logo = listOf("musicContentColorLogoTrimmed", "brandLogo", "logo")
             .firstNotNullOfOrNull { editorial?.get(it)?.jsonObject }
 
-        if (hero == null && logo == null) return null
+        if (hero == null && logo == null && squareVideo == null) return null
         return Artist(
+            motionUrl = squareVideo?.get("video")?.jsonPrimitive?.content,
+            motionWideUrl = wideVideo?.get("video")?.jsonPrimitive?.content,
             // At the picture's own proportions rather than forced into a
             // portrait shape.
             //
@@ -518,6 +540,19 @@ object AppleCatalog {
                 )
             },
         )
+    }
+
+    /**
+     * An artist's `editorialVideo`, read off their own entry: a search does not
+     * carry it. Null where there is none or the entry could not be read.
+     */
+    private suspend fun artistVideos(id: String, storefront: String): JsonObject? {
+        val bearer = token() ?: return null
+        val body = get("$API/$storefront/artists/$id?extend=editorialVideo", bearer) ?: return null
+        return runCatching {
+            json.parseToJsonElement(body).jsonObject["data"]?.jsonArray?.firstOrNull()
+                ?.jsonObject?.get("attributes")?.jsonObject?.get("editorialVideo")?.jsonObject
+        }.getOrNull()
     }
 
     private suspend fun lookUpAlbum(name: String, artist: String, storefront: String): Album? {
@@ -639,7 +674,7 @@ object AppleCatalog {
      * a portrait.
      */
     private fun kotlinx.serialization.json.JsonObject.motion(): kotlinx.serialization.json.JsonObject? =
-        listOf("motionDetailTall", "motionTallVideo3x4", "motionDetailSquare")
+        listOf("motionDetailTall", "motionTallVideo3x4", "motionDetailSquare", "motionSquareVideo1x1")
             .firstNotNullOfOrNull { get("editorialVideo")?.jsonObject?.get(it)?.jsonObject }
 
     /**
@@ -651,11 +686,18 @@ object AppleCatalog {
      * ones, only the second exists. Reading just the first was why a record
      * could open as its sleeve while an edition of it opened as a photograph.
      */
+    /**
+     * A record's editorial portrait.
+     *
+     * Not `superHeroTall`, which is not a picture of its own: it is the square
+     * sleeve set at the top and carried down on a dark floor, which the player
+     * already does with the sleeve itself (see HeroBackdrop's extension). And
+     * Apple makes it when it is asked for, at every size: measured on sixty
+     * records never asked for before, the first byte came after 2.3 to 3.7 s
+     * at the size the player wants, where the sleeve arrives in 0.15.
+     */
     private fun kotlinx.serialization.json.JsonObject.tall(): String? =
-        get("editorialArtwork")?.jsonObject?.let { art ->
-            art["staticDetailTall"]?.jsonObject?.template()
-                ?: art["superHeroTall"]?.jsonObject?.template()
-        }
+        get("editorialArtwork")?.jsonObject?.get("staticDetailTall")?.jsonObject?.template()
 
     private suspend fun search(
         term: String,
@@ -719,6 +761,9 @@ object AppleCatalog {
             return it
         }
 
+        // On mobile data too: the bundle is a few megabytes once every few
+        // weeks, and held back for Wi-Fi a phone that is mostly out had no
+        // moving covers or artist pages at all.
         val page = get(SITE, null) ?: return null
         // The player's own bundle, whichever hash it carries today.
         val script = Regex("""/assets/[^"']*index[^"']*\.js""").find(page)?.value ?: return null
@@ -784,7 +829,19 @@ object AppleCatalog {
             }
             .build()
 
-        client.newCall(request).execute().use { response ->
+        val started = android.os.SystemClock.elapsedRealtime()
+        val call = try {
+            client.newCall(request).execute()
+        } catch (failure: java.io.IOException) {
+            failures.incrementAndGet()
+            throw failure
+        }
+        call.use { response ->
+            android.util.Log.i(
+                TAG,
+                "timing: ${response.code} in ${android.os.SystemClock.elapsedRealtime() - started} ms " +
+                    url.substringBefore('?').takeLast(60),
+            )
             if (response.code == 401 || response.code == 403) {
                 // Rotated, or refused. Either way the one we hold is no use —
                 // including the one on disk, or the next run would start by
@@ -793,10 +850,55 @@ object AppleCatalog {
                 store?.edit()?.remove(KEY_TOKEN)?.remove(KEY_TOKEN_UNTIL)?.apply()
                 return@withContext null
             }
-            if (!response.isSuccessful) return@withContext null
+            if (!response.isSuccessful) {
+                // A refusal or a fault on their side is not an answer: see
+                // failures. A 404 is one.
+                if (response.code != 404) failures.incrementAndGet()
+                return@withContext null
+            }
             response.body?.string()
         }
     }
+
+    /**
+     * Requests that failed rather than answered: the network, a timeout, a
+     * refusal, a fault on Apple's side. A lookup that saw one is not taken
+     * for "Apple has nothing": that is kept for the run, and a failure kept
+     * as one left a page without its picture until the app was restarted.
+     */
+    private val failures = java.util.concurrent.atomic.AtomicInteger()
+
+    /**
+     * [lookUp] in the phone's own storefront, and in the United States one as
+     * well when the first has no moving picture: Apple files the videos in
+     * some storefronts and not others. What the phone's storefront said (its
+     * language) is kept, with the other's video. Null, and [failed] true, when
+     * a request failed rather than answered.
+     */
+    private suspend fun <T> withMotionFrom(
+        storefront: String,
+        lookUp: suspend (String) -> T?,
+        motion: (T) -> String?,
+        merge: (T, T) -> T,
+    ): Pair<T?, Boolean> {
+        val before = failures.get()
+        val here = lookUp(storefront)
+        if ((here == null || motion(here) == null) && storefront != FALLBACK_STOREFRONT) {
+            val there = lookUp(FALLBACK_STOREFRONT)
+            val found = when {
+                there == null || motion(there) == null -> here
+                here == null -> there
+                else -> merge(here, there)
+            }
+            return found to (found == null && failures.get() != before)
+        }
+        return here to (here == null && failures.get() != before)
+    }
+
+    /** A filled JPEG address as the WebP the same address serves; see [size]. */
+    private fun asWebp(url: String): String =
+        if (!url.contains("mzstatic.com")) url
+        else url.replace(Regex("(/\\d+x\\d+[A-Za-z0-9.]*?)\\.jpg(\\?[^/]*)?$"), "$1.webp$2")
 
     /** Apple gives a URL with the size still to be filled in. */
     private fun kotlinx.serialization.json.JsonObject.template(): String? =
@@ -831,14 +933,28 @@ object AppleCatalog {
         // logo has to come back as a PNG cropped `sr`, or the transparency it is
         // made of is flattened onto white and the artist name arrives as a white
         // slab — so the segment is rewritten rather than filled in.
+        val simple = Regex("/\\d+x\\d+[a-z]{2}\\.(jpg|png|webp)$")
+        if (simple.containsMatchIn(filled)) {
+            return filled.replace(simple, "/" + width + "x" + height + crop + "." + format)
+        }
+        // An editorial picture's segment carries a crop of its own and a
+        // query, `.../1600x2134SHT.AMTPPS01.jpg?l=it-IT`, which the pattern
+        // above leaves alone: those came down as JPEGs three times the size
+        // of the WebP the same address serves (918KB against 308KB measured).
+        // The crop is kept, since it is what frames the picture; only the
+        // file type changes.
+        if (format != "webp") return filled
         return filled.replace(
-            Regex("/\\d+x\\d+[a-z]{2}\\.(jpg|png|webp)$"),
-            "/" + width + "x" + height + crop + "." + format,
+            Regex("(/\\d+x\\d+[A-Za-z0-9.]*?)\\.(jpg|png)(\\?[^/]*)?$"),
+            "$1.webp$3",
         )
     }
 
     /** How long a remembered answer is still the right one. */
     private const val CACHE_MS = 30L * 24 * 60 * 60 * 1000
+
+    /** The crop code of the portrait Apple generates out of a sleeve; see tall(). */
+    private const val SUPER_HERO_CROP = "SHT.AMTPPS01"
 
     private const val KEY_TOKEN = "token"
     private const val KEY_TOKEN_UNTIL = "token-until"

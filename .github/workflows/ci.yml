@@ -27,7 +27,7 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+        run: ./gradlew :app:assembleDebug -Dorg.gradle.jvmargs="-Xmx4096m -Dfile.encoding=UTF-8" -Dkotlin.daemon.jvmargs="-Xmx2048m -Dfile.encoding=UTF-8" --stacktrace
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4

@@ -1,5 +1,6 @@
 package dev.lelonio.square.ui.player
 
+import dev.lelonio.square.ui.components.GlassChoiceMenu
 import dev.lelonio.square.ui.components.copyFrame
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.SizeTransform
@@ -55,12 +56,15 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import dev.lelonio.square.ui.components.mixRing
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -71,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
@@ -107,6 +112,8 @@ import androidx.core.graphics.scale
 import dev.lelonio.square.ui.glass.pressable
 import dev.lelonio.square.ui.glass.LocalGlassEffectConfig
 import dev.lelonio.square.ui.glass.backdrop.Backdrop
+import dev.lelonio.square.ui.glass.backdrop.drawBackdrop
+import dev.lelonio.square.ui.glass.backdrop.effects.blur
 import dev.lelonio.square.ui.glass.liquidGlass
 import dev.lelonio.square.ui.glass.backdrop.backdrops.layerBackdrop
 import dev.lelonio.square.ui.glass.backdrop.backdrops.rememberCombinedBackdrop
@@ -114,6 +121,7 @@ import dev.lelonio.square.ui.glass.backdrop.backdrops.rememberLayerBackdrop
 import dev.lelonio.square.R
 import dev.lelonio.square.ui.MainViewModel
 import dev.lelonio.square.ui.components.Artwork
+import dev.lelonio.square.ui.glass.GlassBlendGroup
 import dev.lelonio.square.ui.glass.LiquidButton
 import dev.lelonio.square.ui.library.formatDuration
 import dev.lelonio.square.ui.theme.softShadow
@@ -124,6 +132,11 @@ import com.adamglin.PhosphorIcons
 import com.adamglin.phosphoricons.regular.DeviceRotate
 import com.adamglin.phosphoricons.Fill
 import com.adamglin.phosphoricons.Regular
+import com.adamglin.phosphoricons.Bold
+import com.adamglin.phosphoricons.bold.ArrowCircleDown
+import com.adamglin.phosphoricons.bold.Waveform
+import com.adamglin.phosphoricons.fill.TextAa
+import com.adamglin.phosphoricons.regular.TextAa
 import com.adamglin.phosphoricons.fill.Heart
 import com.adamglin.phosphoricons.fill.Pause
 import com.adamglin.phosphoricons.fill.MicrophoneStage
@@ -151,6 +164,9 @@ import kotlin.math.abs
  * moving it one to one drags the whole screen's refraction along with it.
  */
 private const val CANVAS_SWIPE_FOLLOW = 0.35f
+
+/** How far the cover fades under a swipe that has crossed the whole screen. */
+private const val COVER_SWIPE_DIM = 0.7f
 
 /**
  * How far a Canvas is darkened while playback is paused.
@@ -181,28 +197,76 @@ private const val PAUSED_DIM = 0.55f
 /** How far the picture behind an open panel goes down. */
 private const val PANEL_DIM = 0.26f
 
+/** How far the room behind the player is blurred under an open panel. */
+private val PANEL_BLUR = 26.dp
+
 private const val CANVAS_HANDOVER = 500
 
 /** The shape the catalogue files an extended cover in: three by four. */
 private const val DETAIL_ASPECT = 3f / 4f
 
-/**
- * Where a Canvas stops being a picture, in its own slot's terms.
- *
- * The same shape as the cover's fade — see HeroBackdrop's `softening` — written
- * out here because a clip is drawn by a different path and there is nothing to
- * share but the numbers. Eased rather than straight: a linear ramp has a corner
- * at each end, and a corner across a moving picture is a band.
- */
-private val CLIP_FADE: Array<Pair<Float, Color>> = clipFade(0.82f, 0.97f)
+/** How out of focus a Canvas is under the video and quality buttons. */
+private val CLIP_FOOT_BLUR = 28.dp
 
-private fun clipFade(from: Float, to: Float): Array<Pair<Float, Color>> {
-    val steps = 8
-    return Array(steps + 1) { index ->
-        val t = index.toFloat() / steps
-        val eased = t * t * (3f - 2f * t)
-        (from + (to - from) * t) to Color.Black.copy(alpha = 1f - eased)
-    }
+/** The resolution the blurred part of a Canvas is worked at; see ClipFoot. */
+private const val CLIP_FOOT_SCALE = 0.25f
+
+/**
+ * How tall the passage from the sharp clip to the blurred one is, centred on
+ * the top of the video and quality row. Eased rather than straight: a linear
+ * ramp has a corner at each end, and a corner across a moving picture is a band.
+ */
+private val CLIP_FOOT_EDGE = 72.dp
+
+/**
+ * The Canvas again, blurred, from [topInWindow] to the foot of the screen.
+ *
+ * It draws the clip's recorded layer, so the video is decoded once and only
+ * blurred here.
+ */
+@Composable
+private fun ClipFoot(
+    backdrop: Backdrop,
+    topInWindow: Float,
+    shown: () -> Float,
+) {
+    var ownTop by remember { mutableFloatStateOf(0f) }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { ownTop = it.positionInWindow().y }
+            .graphicsLayer {
+                alpha = shown()
+                compositingStrategy = CompositingStrategy.Offscreen
+            }
+            .drawWithContent {
+                drawContent()
+                val edge = CLIP_FOOT_EDGE.toPx()
+                val from = topInWindow - ownTop - edge / 2f
+                val steps = 8
+                val stops = Array(steps + 1) { index ->
+                    val t = index.toFloat() / steps
+                    val eased = t * t * (3f - 2f * t)
+                    val y = (from + edge * t) / size.height
+                    y.coerceIn(0f, 1f) to Color.Black.copy(alpha = eased)
+                }
+                drawRect(
+                    brush = Brush.verticalGradient(*stops),
+                    blendMode = BlendMode.DstIn,
+                )
+            }
+            .drawBackdrop(
+                backdrop = backdrop,
+                shape = { androidx.compose.ui.graphics.RectangleShape },
+                // At a quarter of the screen's resolution, with the radius
+                // scaled to match: the blur hides the upscaling, and every
+                // frame of the clip is blurred over a sixteenth of the pixels.
+                effects = { blur(CLIP_FOOT_BLUR.toPx() * CLIP_FOOT_SCALE) },
+                backdropScale = CLIP_FOOT_SCALE,
+                highlight = null,
+                shadow = null,
+            ),
+    )
 }
 
 /**
@@ -504,6 +568,10 @@ fun PlayerScreen(
     val canvas = canvas?.takeIf { !videoOn }
 
     val canvasShift = remember { mutableFloatStateOf(0f) }
+    // The same gesture over the cover. Not a shift: the picture is not moved,
+    // only dimmed as the finger goes, and the next one comes in through the
+    // cover's own crossfade, the way it does on a tap of next.
+    val coverSwipe = remember { mutableFloatStateOf(0f) }
 
     // Whether the clip has put a frame on screen yet.
     //
@@ -535,13 +603,21 @@ fun PlayerScreen(
     //
     // The clip's layer covers the whole screen and is redrawn with every frame
     // of the video, so every pane reading it redid its blur thirty times a
-    // second, including the title, the controls and the tabs, which on most
-    // phones sit below the clip, where the layer is empty. Measured rather
-    // than assumed: on a short screen the title does reach into the clip, and
-    // there it keeps refracting it.
-    var clipBottom by remember { mutableFloatStateOf(Float.MAX_VALUE) }
+    // second, the title, the controls and the tabs included. Below the video
+    // and quality row the clip is shown out of focus anyway (see ClipFoot),
+    // so the panes there read the still ground instead: behind that much
+    // blur and frost the motion was only a shimmer, at the price of half the
+    // player's frames.
     var lowerTop by remember { mutableFloatStateOf(0f) }
-    val lowerBackdropAlone = if (lowerTop >= clipBottom) groundBackdrop else glassBackdrop
+    // The top of the video and quality row, in the window: where a Canvas
+    // starts to be blurred.
+    var blurTop by remember { mutableFloatStateOf(Float.NaN) }
+    // Only for a clip, though: with the cover in its slot the same layer
+    // holds the cover and its extension down to the foot of the screen, which
+    // is what the panes sit on. Reading the ground alone there, the title
+    // refracted the sleeve's red from under a grey screen.
+    val showingClip = canvas != null && canvasReady
+    val lowerBackdropAlone = if (showingClip && !blurTop.isNaN() && lowerTop >= blurTop) groundBackdrop else glassBackdrop
 
     // The panes over a moving Apple cover read the page's own blurred ground
     // instead of the cover. The cover is in the layer they refract, and every
@@ -549,6 +625,9 @@ fun PlayerScreen(
     // blurred again; behind this much glass the motion is only a shimmer, and
     // it was costing the player half its frames.
     val coverMoving = coverMotionUrl != null && canvas == null
+    var qualityOpen by remember { mutableStateOf(false) }
+    var qualityAnchor by remember { mutableStateOf(androidx.compose.ui.unit.IntRect.Zero) }
+    val qualityTrigger = dev.lelonio.square.ui.components.rememberGlassMenuTrigger()
     val upperBackdrop = when {
         panel != PlayerPanel.NONE -> groundBackdrop
         coverMoving -> groundBackdrop
@@ -567,7 +646,17 @@ fun PlayerScreen(
     // like different glass (#85); moved to the cover's layer, the tabs at the
     // foot took its dark end and came out grey under brown panes.
     val panelBackdrop = groundBackdrop
-    val lowerBackdrop = if (panel != PlayerPanel.NONE) panelBackdrop else lowerBackdropMoving
+    // The title, the transport and the tabs read under a panel what they read
+    // over the cover: the cover's layer, with its tone at the foot. On the
+    // ground they turned a pale grey the moment a view opened, while the
+    // cover had them in the record's colour. The ground only where the cover's
+    // layer moves (a clip, a moving cover): there it would be blurred again
+    // with every frame.
+    val lowerBackdrop = if (panel != PlayerPanel.NONE && (showingClip || coverMoving)) {
+        panelBackdrop
+    } else {
+        lowerBackdropMoving
+    }
 
     // Lyrics take over the middle of the screen rather than opening a panel at
     // the bottom, and the Canvas goes out of focus behind them: a clip is
@@ -627,7 +716,7 @@ fun PlayerScreen(
     )
 
     val canvasBlur by animateDpAsState(
-        targetValue = if (panelOpen) 26.dp else 0.dp,
+        targetValue = if (panelOpen) PANEL_BLUR else 0.dp,
         animationSpec = tween(320),
         label = "canvasBlur",
     )
@@ -677,6 +766,10 @@ fun PlayerScreen(
     val coverAccent by dev.lelonio.square.ui.theme.rememberArtworkColor(state.artworkUrl)
     val coverTone = dev.lelonio.square.ui.theme.pageColorFor(coverAccent)
 
+    // The glass keeps its frost under a panel too. It used to give way as
+    // the room behind blurred, and the transport, the title and the tab bar
+    // turned from the cover's tinted glass to a pale grey one at every
+    // change of view; the same glass on every view is the one the cover has.
     Box(
         Modifier
             .fillMaxSize()
@@ -721,6 +814,10 @@ fun PlayerScreen(
                 // above it and moving it one to one drags the whole screen's
                 // refraction with it.
                 .graphicsLayer {
+                    val dim = coverSwipe.floatValue
+                    if (dim != 0f) {
+                        alpha = 1f - (abs(dim) / size.width).coerceIn(0f, 1f) * COVER_SWIPE_DIM
+                    }
                     val shift = canvasShift.floatValue
                     if (shift == 0f) return@graphicsLayer
                     translationX = shift * CANVAS_SWIPE_FOLLOW
@@ -756,8 +853,24 @@ fun PlayerScreen(
                 label = "coverFade",
             )
 
+            // The cover darkens on pause as a Canvas does, still or moving:
+            // the same statement, that the music has stopped, on whatever
+            // picture holds the top of the player.
+            val motionDim by animateFloatAsState(
+                targetValue = if (!state.isPlaying) 1f else 0f,
+                animationSpec = tween(420),
+                label = "coverPausedDim",
+            )
             if (coverFade > 0f) {
-                Box(Modifier.fillMaxSize().graphicsLayer { alpha = coverFade }) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = coverFade }
+                        .drawWithContent {
+                            drawContent()
+                            if (motionDim > 0f) drawRect(Color.Black, alpha = motionDim * PAUSED_DIM)
+                        },
+                ) {
                 // The cover, shown the way every other screen in the app shows
                 // a picture it is built around: filling the top, softening on
                 // the way down, ending on the colour taken from it. A track
@@ -896,31 +1009,15 @@ fun PlayerScreen(
                 label = "clipAlpha",
             )
 
-            // The clip takes the cover's place rather than the screen's.
+            // The clip fills the whole player.
             //
-            // Full-bleed, a Canvas ran under the title, the transport and the
-            // tab bar — every one of them a pane of glass, and glass over a
-            // bright, moving, ungraded picture is not readable at any tint. The
-            // page already knows how to end a picture: the cover sits in this
-            // slot and dissolves into a blurred field made of itself. A clip is
-            // a cover that moves, so it goes in the same slot and gets the same
-            // ending, and the controls sit on the field the way they do for
-            // every other track.
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(DETAIL_ASPECT)
-                    .align(Alignment.TopCenter)
-                    .onGloballyPositioned { clipBottom = it.boundsInWindow().bottom }
-                    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                    .drawWithContent {
-                        drawContent()
-                        drawRect(
-                            brush = Brush.verticalGradient(*CLIP_FADE),
-                            blendMode = BlendMode.DstIn,
-                        )
-                    },
-            ) {
+            // It used to sit in the cover's slot and dissolve into the field
+            // below, as an extended cover does; over a fast-moving clip that
+            // fade was a smear. Now it runs to the foot of the screen, and
+            // from the video and quality buttons down it is shown out of
+            // focus (see ClipFoot), so the title and the transport still sit
+            // on something calm.
+            Box(Modifier.fillMaxSize()) {
             Crossfade(
                 targetState = canvas,
                 animationSpec = tween(500),
@@ -1047,7 +1144,29 @@ fun PlayerScreen(
             }
         }
 
-        CompositionLocalProvider(LocalContentColor provides GlassInk) {
+        // The lower part of a Canvas, from the video and quality buttons
+        // down, out of focus. Drawn from the clip's own recorded layer rather
+        // than a second player, and faded in at its top edge so the sharp
+        // picture melts into the blurred one instead of ending on a line.
+        // Behind a panel the whole clip is blurred already.
+        val clipFootShown by animateFloatAsState(
+            targetValue = if (showingClip && !panelOpen && !sideways && !blurTop.isNaN()) 1f else 0f,
+            animationSpec = tween(CLIP_FADE_MS),
+            label = "clipFoot",
+        )
+        if (clipFootShown > 0f) {
+            ClipFoot(
+                backdrop = canvasBackdrop,
+                topInWindow = blurTop,
+                shown = { clipFootShown },
+            )
+        }
+
+        CompositionLocalProvider(
+            LocalContentColor provides GlassInk,
+            // The Mix's light in the play button takes the colours under it.
+            LocalMixColors provides (auraColors.takeIf { it.isNotEmpty() } ?: listOfNotNull(coverAccent)),
+        ) {
             DismissibleScreen(onDismiss = onCollapse, modifier = Modifier.fillMaxSize()) {
                 Column(
                     Modifier
@@ -1335,11 +1454,23 @@ fun PlayerScreen(
                                 .graphicsLayer { alpha = panelAlpha },
                         ) { stage ->
                             when (stage) {
-                                // Empty: the cover above this AnimatedContent
-                                // is what fills the slot when no panel is open.
-                                // Empty: the cover above this AnimatedContent
-                                // is what fills the slot when no panel is open.
-                                Stage.COVER -> Box(Modifier.fillMaxSize())
+                                // Nothing to draw: the cover is the picture
+                                // behind the player now. But the slot keeps the
+                                // track-change swipe, which went with the square
+                                // sleeve when that was taken off this screen.
+                                // The picture fades as the finger goes rather
+                                // than sliding; see coverSwipe.
+                                Stage.COVER -> CoverGestures(
+                                    onNext = onNext,
+                                    onPrevious = onPrevious,
+                                    canGoNext = state.hasNext,
+                                    canGoPrevious = state.hasPrevious,
+                                    followFinger = false,
+                                    onDrag = { coverSwipe.floatValue = it },
+                                    modifier = Modifier.fillMaxSize(),
+                                ) {
+                                    Box(Modifier.fillMaxSize())
+                                }
 
                                 Stage.VIDEO -> Column(
                                     Modifier.fillMaxSize(),
@@ -1540,7 +1671,12 @@ fun PlayerScreen(
                         Box(
                             Modifier
                                 .align(Alignment.CenterHorizontally)
-                                .height(videoRowHeight),
+                                .height(videoRowHeight)
+                                // Where a Canvas goes out of focus; at rest
+                                // only, as the title's place is measured.
+                                .onGloballyPositioned {
+                                    if (chrome == 1f) blurTop = it.positionInWindow().y
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
                         Row(
@@ -1621,6 +1757,38 @@ fun PlayerScreen(
                                 }
                             }
                         }
+                        // What Soloist streams the song as, and the button that
+                        // picks it. In the video button's place, the row being
+                        // centred, and beside it when the song has a video too.
+                        val streamLabel by dev.lelonio.square.playback.StreamQuality.label
+                            .collectAsStateWithLifecycle()
+                        // A song played from its download, not streamed: said
+                        // by the button's icon.
+                        val fromDownload by dev.lelonio.square.playback.StreamQuality.downloaded
+                            .collectAsStateWithLifecycle()
+                        androidx.compose.animation.AnimatedVisibility(
+                            visible = streamLabel != null && !panelOpen && !sideways,
+                            enter = fadeIn(tween(260)) + scaleIn(tween(260), initialScale = 0.9f),
+                            exit = fadeOut(tween(180)) + scaleOut(tween(180), targetScale = 0.92f),
+                        ) {
+                            // The library's sort button: the menu grows out of
+                            // it in the same liquid glass.
+                            dev.lelonio.square.ui.components.GlassPullDownButton(
+                                icon = if (fromDownload) PhosphorIcons.Bold.ArrowCircleDown else PhosphorIcons.Bold.Waveform,
+                                label = streamLabel.orEmpty(),
+                                semanticLabel = stringResource(R.string.stream_quality) + ": " + streamLabel.orEmpty() +
+                                    if (fromDownload) ", " + stringResource(R.string.stream_downloaded) else "",
+                                onOpen = { qualityOpen = true },
+                                onAnchor = { qualityAnchor = it },
+                                backdrop = upperBackdrop,
+                                trigger = qualityTrigger,
+                                buttonSize = 40.dp,
+                                // The video button's type and icon beside it.
+                                labelStyle = MaterialTheme.typography.labelLarge,
+                                iconSize = 18.dp,
+                                ink = LocalContentColor.current,
+                            )
+                        }
                         }
                         }
 
@@ -1638,11 +1806,14 @@ fun PlayerScreen(
 
                         // Title and artist on their own capsule, with the two
                         // per-track actions on the right.
-                        GlassSurface(
-                            backdrop = lowerBackdrop,
-                            surfaceColor = LocalPlayerFilm.current,
-                            shape = RoundedCornerShape(50),
-                            modifier = Modifier
+                        //
+                        // The glass is the capsule's background, not its
+                        // container. A pane of glass draws what it holds in a
+                        // layer cut to its own shape, and the two buttons,
+                        // which swell and lean under a dragging finger, were
+                        // cut off at the capsule's edge.
+                        Box(
+                            Modifier
                                 .retreat(chrome)
                                 .fillMaxWidth()
                                 // Measured at rest only. Folding away moves
@@ -1652,6 +1823,12 @@ fun PlayerScreen(
                                 .onGloballyPositioned { if (chrome == 1f) lowerTop = it.boundsInWindow().top }
                                 .sharedPill(sharedScope, animatedScope),
                         ) {
+                            GlassSurface(
+                                backdrop = lowerBackdrop,
+                                surfaceColor = LocalPlayerFilm.current,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier.matchParentSize(),
+                            ) {}
                             Row(
                                 Modifier.padding(start = 22.dp, end = 10.dp, top = 12.dp, bottom = 12.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1752,14 +1929,26 @@ fun PlayerScreen(
                             // Tighter on its side, where the column is short.
                             Spacer(Modifier.height(if (sideways) 10.dp else 18.dp))
 
+                            // Where the bar is being dragged to, while it is.
+                            var scrubMs by remember { mutableStateOf<Long?>(null) }
+                            val shownPosition = remember(positionMs) {
+                                derivedStateOf { scrubMs ?: positionMs.value }
+                            }
                             GlassProgressBar(
                                 positionMs = positionMs,
                                 durationMs = state.durationMs,
                                 onSeek = onSeek,
+                                onScrub = { scrubMs = it },
                                 accentColor = GlassInk,
                                 trackColor = GlassInk.copy(alpha = 0.28f),
+                                // The cover's own layer, which carries its
+                                // colours down to here: the ground alone is
+                                // the app behind the player, and the thumb,
+                                // clear glass while it is dragged, came
+                                // out grey over a brown page.
+                                backdrop = glassBackdrop,
                             )
-                            TimeRow(positionMs, state.durationMs)
+                            TimeRow(shownPosition, state.durationMs)
 
                             Spacer(Modifier.height(if (sideways) 6.dp else 14.dp))
                         }
@@ -1832,6 +2021,55 @@ fun PlayerScreen(
             }
         }
 
+        // The stream quality, picked from the button by the title: Soloist's
+        // levels while Soloist plays, librespot's while librespot does.
+        val qualityContext = androidx.compose.ui.platform.LocalContext.current
+        val soloistInFront by dev.lelonio.square.playback.StreamQuality.soloistInFront
+            .collectAsStateWithLifecycle()
+        GlassChoiceMenu(
+            visible = qualityOpen,
+            anchor = qualityAnchor,
+            backdrop = upperBackdrop,
+            onDismiss = { qualityOpen = false },
+            trigger = qualityTrigger,
+            width = 240.dp,
+        ) {
+            if (soloistInFront) {
+                val currentQuality = dev.lelonio.square.playback.soloist.SoloistEngine.quality(qualityContext)
+                listOf(
+                    5 to R.string.stream_quality_lossless,
+                    4 to R.string.stream_quality_very_high,
+                    3 to R.string.stream_quality_high,
+                    2 to R.string.stream_quality_normal,
+                ).forEach { (level, name) ->
+                    dev.lelonio.square.ui.components.GlassMenuItem(
+                        stringResource(name),
+                        selected = level == currentQuality,
+                        onClick = {
+                            qualityOpen = false
+                            if (level != currentQuality) {
+                                dev.lelonio.square.playback.soloist.SoloistEngine.setQuality(qualityContext, level)
+                            }
+                        },
+                    )
+                }
+            } else {
+                val store = remember(qualityContext) {
+                    (qualityContext.applicationContext as dev.lelonio.square.SquareApplication).quality
+                }
+                val chosen by store.quality.collectAsStateWithLifecycle()
+                dev.lelonio.square.data.Quality.entries.forEach { quality ->
+                    dev.lelonio.square.ui.components.GlassMenuItem(
+                        stringResource(quality.label),
+                        selected = quality == chosen,
+                        onClick = {
+                            qualityOpen = false
+                            if (quality != chosen) store.set(quality)
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -2230,8 +2468,17 @@ private fun TopBar(
             }
         }
         if (connectAvailable) {
+            val jam by dev.lelonio.square.data.Jam.session.collectAsStateWithLifecycle()
             GlassButton(backdrop, onClick = onOpenDevices) {
-                Icon(
+                // In a Jam, who is in it, in place of the icon: two pictures
+                // overlapping fit the disc, centred, as Spotify's own pill has
+                // them.
+                val inJam = jam
+                if (inJam != null) {
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                        JamAvatars(inJam.members, size = 22.dp, max = 2)
+                    }
+                } else Icon(
                     PhosphorIcons.Regular.Devices,
                     contentDescription = stringResource(R.string.devices),
                     // Lit for as long as the music is coming out of another
@@ -2493,98 +2740,112 @@ internal fun Controls(
      */
     toggles: Float = 1f,
 ) {
+    // One blend group, as upstream draws a row of glass buttons: a pressed
+    // disc swells towards its neighbour and melts into it as they meet.
+    GlassBlendGroup(backdrop = backdrop, modifier = Modifier.fillMaxWidth()) {
     Row(
         Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceEvenly,
     ) {
-        // Their place is kept, so the discs do not slide; a press on the empty
-        // place does nothing but bring them back.
-        val togglesOn = toggles > 0.5f
-        Box(Modifier.graphicsLayer { alpha = toggles }) {
-            ToggleIcon(
-                icon = PhosphorIcons.Regular.Shuffle,
-                description = stringResource(if (state.smartShuffle) R.string.smart_shuffle else R.string.shuffle_play),
-                active = state.shuffleEnabled,
-                smart = state.smartShuffle,
-                onClick = { if (togglesOn) onToggleShuffle() },
-            )
-        }
+            // Their place is kept, so the discs do not slide; a press on the empty
+            // place does nothing but bring them back.
+            val togglesOn = toggles > 0.5f
+            Box(Modifier.graphicsLayer { alpha = toggles }) {
+                ToggleIcon(
+                    icon = PhosphorIcons.Regular.Shuffle,
+                    description = stringResource(if (state.smartShuffle) R.string.smart_shuffle else R.string.shuffle_play),
+                    active = state.shuffleEnabled,
+                    smart = state.smartShuffle,
+                    onClick = { if (togglesOn) onToggleShuffle() },
+                )
+            }
 
-        // Three discs of the same material, the middle one larger. The reference
-        // gives the transport its own row of circles rather than icons on a bar,
-        // and the size difference is the only thing marking the primary action —
-        // no fill, no accent.
-        RoundGlassButton(
-            backdrop = backdrop,
-            size = 62.dp,
-            enabled = state.hasPrevious,
-            onClick = onPrevious,
-        ) {
-            Icon(
-                PhosphorIcons.Fill.SkipBack,
-                contentDescription = stringResource(R.string.previous),
-                modifier = Modifier.size(30.dp),
-            )
-        }
+            // Three discs of the same material, the middle one larger. The reference
+            // gives the transport its own row of circles rather than icons on a bar,
+            // and the size difference is the only thing marking the primary action —
+            // no fill, no accent.
+            RoundGlassButton(
+                backdrop = backdrop,
+                size = 62.dp,
+                // With nothing before it, it still takes the song back to its
+                // start (#173): greyed out, a listener on the first track had
+                // to drag the bar back by hand.
+                enabled = state.hasPrevious || state.hasItem,
+                onClick = onPrevious,
+            ) {
+                Icon(
+                    PhosphorIcons.Fill.SkipBack,
+                    contentDescription = stringResource(R.string.previous),
+                    modifier = Modifier.size(30.dp),
+                )
+            }
 
-        RoundGlassButton(backdrop = backdrop, size = 76.dp, onClick = onTogglePlay) {
-            // A ring around the icon while the track is still being fetched.
-            //
-            // Worth its place here and nowhere else: a YouTube track has to have
-            // its stream resolved before a single byte can be read, which takes
-            // long enough that a tap on play looks like it did nothing at all.
-            // Around the button rather than in place of it, so the control stays
-            // where it is and stays pressable.
-            // A Box, because the button lays its content out in a row and the
-            // ring belongs *around* the icon rather than beside it.
-            Box(contentAlignment = Alignment.Center) {
-                if (state.isBuffering) {
-                    CircularProgressIndicator(
-                        color = LocalContentColor.current.copy(alpha = 0.5f),
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(52.dp),
-                    )
-                }
-                Crossfade(
-                    state.wantsPlay,
-                    animationSpec = tween(180),
-                    label = "playPause",
-                ) { playing ->
-                    Icon(
-                        imageVector = if (playing) PhosphorIcons.Fill.Pause else PhosphorIcons.Fill.Play,
-                        contentDescription = stringResource(if (playing) R.string.pause else R.string.play),
-                        modifier = Modifier.size(34.dp),
-                    )
+            // Ringed while a playlist plays as a Spotify Mix, as the official
+            // player's button is; see Mixes.playing.
+            val mixPlaying by dev.lelonio.square.playback.Mixes.playing.collectAsStateWithLifecycle()
+            Box {
+            RoundGlassButton(backdrop = backdrop, size = 76.dp, onClick = onTogglePlay) {
+                // A ring around the icon while the track is still being fetched.
+                //
+                // Worth its place here and nowhere else: a YouTube track has to have
+                // its stream resolved before a single byte can be read, which takes
+                // long enough that a tap on play looks like it did nothing at all.
+                // Around the button rather than in place of it, so the control stays
+                // where it is and stays pressable.
+                // A Box, because the button lays its content out in a row and the
+                // ring belongs *around* the icon rather than beside it.
+                Box(contentAlignment = Alignment.Center) {
+                    // A Mix playing: light moving inside the glass, with the music.
+                    if (mixPlaying) MixAurora(Modifier.size(76.dp))
+                    if (state.isBuffering) {
+                        CircularProgressIndicator(
+                            color = LocalContentColor.current.copy(alpha = 0.5f),
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(52.dp),
+                        )
+                    }
+                    Crossfade(
+                        state.wantsPlay,
+                        animationSpec = tween(180),
+                        label = "playPause",
+                    ) { playing ->
+                        Icon(
+                            imageVector = if (playing) PhosphorIcons.Fill.Pause else PhosphorIcons.Fill.Play,
+                            contentDescription = stringResource(if (playing) R.string.pause else R.string.play),
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
                 }
             }
-        }
+            }
 
-        RoundGlassButton(
-            backdrop = backdrop,
-            size = 62.dp,
-            enabled = state.hasNext,
-            onClick = onNext,
-        ) {
-            Icon(
-                PhosphorIcons.Fill.SkipForward,
-                contentDescription = stringResource(R.string.next),
-                modifier = Modifier.size(30.dp),
-            )
-        }
+            RoundGlassButton(
+                backdrop = backdrop,
+                size = 62.dp,
+                enabled = state.hasNext,
+                onClick = onNext,
+            ) {
+                Icon(
+                    PhosphorIcons.Fill.SkipForward,
+                    contentDescription = stringResource(R.string.next),
+                    modifier = Modifier.size(30.dp),
+                )
+            }
 
-        Box(Modifier.graphicsLayer { alpha = toggles }) {
-            ToggleIcon(
-                icon = if (state.repeatMode == Player.REPEAT_MODE_ONE) {
-                    PhosphorIcons.Regular.RepeatOnce
-                } else {
-                    PhosphorIcons.Regular.Repeat
-                },
-                description = stringResource(R.string.repeat),
-                active = state.repeatMode != Player.REPEAT_MODE_OFF,
-                onClick = { if (togglesOn) onCycleRepeat() },
-            )
-        }
+            Box(Modifier.graphicsLayer { alpha = toggles }) {
+                ToggleIcon(
+                    icon = if (state.repeatMode == Player.REPEAT_MODE_ONE) {
+                        PhosphorIcons.Regular.RepeatOnce
+                    } else {
+                        PhosphorIcons.Regular.Repeat
+                    },
+                    description = stringResource(R.string.repeat),
+                    active = state.repeatMode != Player.REPEAT_MODE_OFF,
+                    onClick = { if (togglesOn) onCycleRepeat() },
+                )
+            }
+    }
     }
 }
 
@@ -2655,11 +2916,13 @@ private fun RoundGlassButton(
         onClick = { if (enabled) onClick() },
         onLongClick = if (enabled) onLongClick else null,
         backdrop = backdrop,
-        modifier = modifier
-            .size(size)
-            // Dimmed rather than removed when there is nowhere to go: a control
-            // that disappears makes the whole row jump.
-            .graphicsLayer { alpha = if (enabled) 1f else 0.4f },
+        // Dimmed rather than removed when there is nowhere to go: a control
+        // that disappears makes the whole row jump. Through the button's own
+        // `enabled`, which also stops it answering a press: dimmed from out
+        // here, it still grew under a held finger, and the glass growing out
+        // of the dimmed layer showed as a square box inside the disc.
+        enabled = enabled,
+        modifier = modifier.size(size),
         contentHeight = size,
         contentPadding = 0.dp,
         // Matched to the bottom bar and the mini player. At the upstream 2dp
@@ -2818,6 +3081,17 @@ private fun LyricsStage(
     val style by preferences.lyricsStyle.collectAsStateWithLifecycle()
     var optionsOpen by remember(query?.uri) { androidx.compose.runtime.mutableStateOf(false) }
 
+    // The words shown as late as the listener set for these headphones (#143):
+    // the position they follow is the player's, less the delay, and a line
+    // pressed seeks to where it is heard rather than where it is shown.
+    val output = rememberAudioOutput()
+    val offsets by preferences.lyricsOffsets.collectAsStateWithLifecycle()
+    val delayMs by androidx.compose.runtime.rememberUpdatedState((offsets[output.key] ?: 0).toLong())
+    val heardMs = remember(positionMs) {
+        androidx.compose.runtime.derivedStateOf { (positionMs.value - delayMs).coerceAtLeast(0L) }
+    }
+    val seekHeard: (Long) -> Unit = { onSeek((it + delayMs).coerceAtLeast(0L)) }
+
     // Off when a song starts: turning it on is asking to read this one.
     var translated by androidx.compose.runtime.saveable.rememberSaveable(lyrics) {
         androidx.compose.runtime.mutableStateOf(false)
@@ -2854,17 +3128,56 @@ private fun LyricsStage(
         translating = false
     }
 
-    val shown = remember(lyrics, machine) {
-        val answers = machine
-        if (lyrics == null || answers == null) {
+    // The words spelt in Latin letters, for a song in a script the listener
+    // does not read; see Romanize. Off when a song starts, like the
+    // translation, and offered only where there is something to spell out.
+    var romanized by androidx.compose.runtime.saveable.rememberSaveable(lyrics) {
+        androidx.compose.runtime.mutableStateOf(false)
+    }
+    val canRomanize = remember(lyrics) {
+        dev.lelonio.square.backend.lyrics.Romanize.available &&
+            dev.lelonio.square.backend.lyrics.Romanize.wanted(lyrics?.lines.orEmpty().map { it.text })
+    }
+    var spelt by remember(lyrics) { androidx.compose.runtime.mutableStateOf<List<String>?>(null) }
+    androidx.compose.runtime.LaunchedEffect(lyrics, romanized) {
+        if (!romanized || lyrics == null || spelt != null) return@LaunchedEffect
+        // Off the main thread: ICU builds its rules the first time it is asked.
+        spelt = runCatching {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                dev.lelonio.square.backend.lyrics.Romanize.lines(lyrics.lines.map { it.text })
+            }
+        }.getOrNull()
+    }
+
+    // Under each line, the pronunciation first and the meaning after it, in
+    // the place the translation has always had.
+    val shown = remember(lyrics, machine, spelt, translated, romanized) {
+        if (lyrics == null) {
             lyrics
         } else {
             lyrics.copy(
                 lines = lyrics.lines.mapIndexed { index, line ->
-                    line.copy(translation = answers.getOrNull(index)?.takeIf { it.isNotBlank() })
+                    val meaning = if (translated) {
+                        machine?.getOrNull(index)?.takeIf { it.isNotBlank() } ?: line.translation
+                    } else {
+                        null
+                    }
+                    val sound = spelt?.getOrNull(index)?.takeIf { romanized && it.isNotBlank() }
+                    line.copy(
+                        translation = listOfNotNull(sound, meaning?.takeIf { it.isNotBlank() })
+                            .joinToString("\n")
+                            .ifEmpty { null },
+                    )
                 },
             )
         }
+    }
+
+    // The song's own direction for the words, the app's for everything around
+    // them; see lyricsDirection.
+    val appDirection = LocalLayoutDirection.current
+    val songDirection = remember(lyrics, appDirection) {
+        lyricsDirection(lyrics?.lines.orEmpty(), appDirection)
     }
 
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2890,25 +3203,30 @@ private fun LyricsStage(
                 color = GlassInkDim,
             )
 
-            style == dev.lelonio.square.data.PreferencesStore.LyricsStyle.CLASSIC -> ClassicLyricsView(
-                lyrics = shown ?: lyrics,
-                positionMs = positionMs,
-                showTranslation = translated,
-                onSeek = onSeek,
-                modifier = Modifier.fillMaxSize(),
-            )
+            style == dev.lelonio.square.data.PreferencesStore.LyricsStyle.CLASSIC -> CompositionLocalProvider(
+                LocalLayoutDirection provides songDirection,
+            ) {
+                ClassicLyricsView(
+                    lyrics = shown ?: lyrics,
+                    positionMs = heardMs,
+                    showTranslation = translated || romanized,
+                    onSeek = seekHeard,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
 
             else -> CompositionLocalProvider(
                 LocalLyricVisualSettings provides LocalLyricVisualSettings.current.let {
                     if (alone) it.copy(inactiveBlur = 0f) else it
                 },
+                LocalLayoutDirection provides songDirection,
             ) {
                 LyricsView(
                     lyrics = shown ?: lyrics,
-                    positionMs = positionMs,
+                    positionMs = heardMs,
                     isPlaying = isPlaying,
-                    showTranslation = translated,
-                    onSeek = onSeek,
+                    showTranslation = translated || romanized,
+                    onSeek = seekHeard,
                     modifier = Modifier.fillMaxSize(),
                 )
             }
@@ -2941,7 +3259,14 @@ private fun LyricsStage(
                 // translation to sit above, so it takes that place instead.
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(end = 6.dp, bottom = if (lyrics != null) 106.dp else 56.dp),
+                    .padding(
+                        end = 6.dp,
+                        bottom = when {
+                            lyrics == null -> 56.dp
+                            canRomanize -> 156.dp
+                            else -> 106.dp
+                        },
+                    ),
             )
         }
 
@@ -2964,6 +3289,24 @@ private fun LyricsStage(
                     // side would read as belonging to something else.
                     .align(Alignment.BottomEnd)
                     .padding(end = 6.dp, bottom = 56.dp),
+            )
+        }
+
+        // The pronunciation, in the same column: beside the translation
+        // because the two answer the same reader, one who does not read the
+        // song's language.
+        if (lyrics != null && !optionsOpen && canRomanize) {
+            TranslationToggle(
+                on = romanized,
+                busy = romanized && spelt == null,
+                onChange = { romanized = it },
+                backdrop = backdrop,
+                iconOn = com.adamglin.PhosphorIcons.Fill.TextAa,
+                iconOff = com.adamglin.PhosphorIcons.Regular.TextAa,
+                description = stringResource(R.string.pronunciation),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 6.dp, bottom = 106.dp),
             )
         }
 
@@ -3078,7 +3421,7 @@ private fun SongCard(
                 horizontalArrangement = Arrangement.spacedBy(18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                CardButton(PhosphorIcons.Fill.SkipBack, stringResource(R.string.previous), 40.dp, state.hasPrevious, onPrevious)
+                CardButton(PhosphorIcons.Fill.SkipBack, stringResource(R.string.previous), 40.dp, state.hasPrevious || state.hasItem, onPrevious)
                 CardButton(
                     if (state.wantsPlay) PhosphorIcons.Fill.Pause else PhosphorIcons.Fill.Play,
                     stringResource(if (state.wantsPlay) R.string.pause else R.string.play),
@@ -3160,3 +3503,5 @@ private fun speedLabel(speed: Float): String {
     val format = java.text.DecimalFormat("0.##")
     return format.format(speed.toDouble()) + "×"
 }
+
+

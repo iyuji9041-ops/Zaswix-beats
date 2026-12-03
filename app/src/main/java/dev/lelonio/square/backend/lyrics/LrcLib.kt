@@ -158,5 +158,5 @@ object LrcLib {
 
     private val LRC_LINE = Regex("\\[(\\d{1,2}):(\\d{2})[.:](\\d{2,3})\\](.*)")
 
-    private const val USER_AGENT = "Square (https://github.com/lelonio/square)"
+    private const val USER_AGENT = "Zaswix-beats (https://github.com/iyuji9041-ops/Zaswix-beats)"
 }

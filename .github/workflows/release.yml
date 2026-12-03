@@ -48,7 +48,8 @@ jobs:
         run: chmod +x gradlew
 
       - name: Build Release APK
-        run: ./gradlew :app:assembleRelease --stacktrace
+        # Every ABI and the universal APK: see allAbis in app/build.gradle.kts.
+        run: ./gradlew :app:assembleRelease -Psquare.allAbis=true -Dorg.gradle.jvmargs="-Xmx4096m -Dfile.encoding=UTF-8" -Dkotlin.daemon.jvmargs="-Xmx2048m -Dfile.encoding=UTF-8" --stacktrace
 
       - name: Upload Release Artifacts
         uses: actions/upload-artifact@v4

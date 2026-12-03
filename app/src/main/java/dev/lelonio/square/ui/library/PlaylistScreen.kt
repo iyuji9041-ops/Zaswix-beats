@@ -1,5 +1,6 @@
 package dev.lelonio.square.ui.library
 
+import dev.lelonio.square.ui.components.glassMenuTrigger
 import androidx.compose.ui.text.withLink
 import androidx.annotation.StringRes
 import androidx.compose.animation.AnimatedVisibility
@@ -8,6 +9,19 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import com.adamglin.phosphoricons.regular.SlidersHorizontal
+import com.adamglin.phosphoricons.regular.Sparkle
+import com.adamglin.phosphoricons.regular.Waveform
 import androidx.compose.foundation.layout.RowScope
 import dev.lelonio.square.ui.glass.liquidGlass
 import dev.lelonio.square.ui.player.GlassFilm
@@ -30,6 +44,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -75,6 +90,7 @@ import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import dev.lelonio.square.ui.components.BlurTransformation
@@ -107,7 +123,6 @@ import dev.lelonio.square.ui.glass.backdrop.backdrops.rememberCombinedBackdrop
 import dev.lelonio.square.ui.glass.backdrop.backdrops.rememberBackdropFreeze
 import dev.lelonio.square.ui.components.Artwork
 import dev.lelonio.square.ui.components.CHOICE_MENU_WIDTH
-import dev.lelonio.square.ui.components.GlassChoiceItem
 import dev.lelonio.square.ui.components.GlassChoiceMenu
 import dev.lelonio.square.ui.components.LazyScrollBar
 import dev.lelonio.square.ui.components.SwipeToQueue
@@ -264,6 +279,8 @@ fun PlaylistScreen(
     /** The remembered track order, and where a change to it is stored. */
     storedSort: String? = null,
     onSortChange: (String) -> Unit = {},
+    /** Turns the page's Spotify Mix on or off; see MainViewModel.toggleMix. */
+    onToggleMix: () -> Unit = {},
     /** And which way round it runs; see the same menu. */
     storedSortDescending: Boolean = false,
     onSortDescendingChange: (Boolean) -> Unit = {},
@@ -341,7 +358,14 @@ fun PlaylistScreen(
     // or searching makes them a selection out of it, and playing that as the
     // context would have Spotify play the playlist's own order instead of the
     // one on screen.
-    val asContext = sort == TrackSort.ORIGINAL && !descending && query.isBlank()
+    // A mixed playlist plays in its own order: its transitions are between
+    // neighbours in that order, and the same songs sorted otherwise have none.
+    // The chosen sort is kept, not cleared, and comes back with the mix off.
+    val mixed = state.mixOn && state.mix != null
+    val shownSort = if (mixed) TrackSort.ORIGINAL else sort
+    val shownDescending = descending && !mixed
+
+    val asContext = shownSort == TrackSort.ORIGINAL && !shownDescending && query.isBlank()
 
     // Whether the top songs are shown in full.
     //
@@ -353,14 +377,14 @@ fun PlaylistScreen(
 
     // Derived, not stored: keeping a second list in state would leave the two
     // able to disagree after a reload.
-    val visible = remember(state.tracks, query, sort, descending) {
+    val visible = remember(state.tracks, query, shownSort, shownDescending) {
         state.tracks
             .filter { it.matches(query) }
-            .sortedWith(sort.comparator())
+            .sortedWith(shownSort.comparator())
             // Reversed after sorting rather than by a second comparator: the
             // playlist's own order has no comparator to invert, and turning it
             // upside down is exactly what "descending" means there too.
-            .let { if (descending) it.reversed() else it }
+            .let { if (shownDescending) it.reversed() else it }
     }
 
     // Taken from *this* screen's cover, not from whatever is playing. The two
@@ -479,7 +503,8 @@ fun PlaylistScreen(
     val listBackdrop = rememberLayerBackdrop()
     val listBackdropFreeze = rememberBackdropFreeze()
 
-    var sortAnchor by remember { mutableStateOf(IntOffset.Zero) }
+    var sortAnchor by remember { mutableStateOf(androidx.compose.ui.unit.IntRect.Zero) }
+    val sortTrigger = dev.lelonio.square.ui.components.rememberGlassMenuTrigger()
 
     val density = LocalDensity.current
     val listState = rememberLazyListState()
@@ -500,6 +525,15 @@ fun PlaylistScreen(
     var collapsed by remember(state.uri) { mutableFloatStateOf(0f) }
     LaunchedEffect(state.uri) {
         listState.scrollToItem(0)
+    }
+    // Every change to the search starts the list again from its first row:
+    // the matches are at the top of what is left, and a list held where it
+    // was showed an empty stretch below the last of them, or nothing at all.
+    // The header stays as it is, so the field over it stays put.
+    LaunchedEffect(query) {
+        if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
+            listState.scrollToItem(0)
+        }
     }
     val collapseFraction = { (collapsed / collapseRange).coerceIn(0f, 1f) }
 
@@ -563,7 +597,19 @@ fun PlaylistScreen(
     // as a square, and each is drawn at the shape it was made in. What is left
     // of the header below it is the picture carrying on, blurred.
     val screenWidth = androidx.compose.ui.platform.LocalConfiguration.current.screenWidthDp.dp
-    val artHeight = state.heroAspect
+    // A cover is square, and drawn whole. Cropped to fill the header, which is
+    // taller than it is wide, it lost a strip down either side — the words
+    // and faces a playlist's cover has at its edges. Only a photograph made
+    // for a header is laid over the whole of it.
+    // A moving portrait takes the header the moving covers have, three by
+    // four, whatever the still's own shape: a square one ended halfway down
+    // the header on its own dark foot, a black line across the page.
+    val shownAspect = when {
+        state.motionUrl != null -> 3f / 4f
+        state.heroUrl != null -> state.heroAspect
+        else -> 1f
+    }
+    val artHeight = shownAspect
         ?.let { (screenWidth / it).coerceIn(200.dp, heroHeight) }
         ?: heroHeight
 
@@ -616,8 +662,12 @@ fun PlaylistScreen(
                 // catalogue filed for this record, with the photograph
                 // dissolving into that colour rather than into a blurred
                 // continuation of itself.
-                .background(pageColor)
-                .layerBackdrop(pageBackdrop),
+                // Inside the recorded layer, not ahead of it: drawn before
+                // the layer, the colour was never in it, and every pane of
+                // glass below the picture read nothing and came out black (the
+                // sort button) or grey (its menu).
+                .layerBackdrop(pageBackdrop)
+                .background(pageColor),
         ) {
             // Every page is its own picture, filling the top of the screen:
             // the editorial photograph where the catalogue has one, and the
@@ -640,7 +690,7 @@ fun PlaylistScreen(
                 heroPx = heroPx,
                 collapsedPx = collapsedPx,
                 collapse = collapseFraction,
-                imageAspect = state.heroAspect,
+                imageAspect = shownAspect,
                 pending = state.heroPending,
             )
         }
@@ -712,7 +762,10 @@ fun PlaylistScreen(
             onOpenArtist = { artist ->
                 artist.uri?.let { onOpenItem(dev.lelonio.square.data.SearchItem(it, artist.name, "", null)) }
             },
-            year = state.tracks.firstOrNull()?.year.orEmpty()
+            // The whole day where the source knows it (#161).
+            year = state.tracks.firstOrNull()
+                ?.let { releaseDateLabel(it.releaseDate.ifEmpty { it.year }) }
+                .orEmpty()
                 .takeIf { state.kind == MainViewModel.DetailKind.ALBUM }
                 .orEmpty(),
             updatedAt = updated,
@@ -721,6 +774,7 @@ fun PlaylistScreen(
             collapsedHeight = collapsedHeight,
             topPadding = topPadding,
             onBack = onBack,
+            mixOn = mixed,
             onPlay = {
                 visible.takeIf { it.isNotEmpty() }?.let { onPlayInOrder(it, asContext) }
             },
@@ -837,8 +891,12 @@ fun PlaylistScreen(
                         // several, not the whole of what is below the fold.
                         large = isArtist,
                         sort = sort,
+                        mix = state.mixOn.takeIf { state.mix != null },
+                        onToggleMix = onToggleMix,
                         onSortOpen = { sortOpen = it },
                         onAnchor = { sortAnchor = it },
+                        sortTrigger = sortTrigger,
+                        backdrop = pageBackdrop,
                         // Only where there is more than what is shown.
                         expandable = isArtist &&
                             query.isBlank() &&
@@ -945,7 +1003,8 @@ fun PlaylistScreen(
                     contentType = { _, _ -> "track" },
                 ) { index, track ->
                     // Faded in as the list arrives; nothing moves after that.
-                    Box(Modifier.animateItem(fadeInSpec = tween(260), placementSpec = null, fadeOutSpec = null)) {
+                    // A column, so a mix's transition can sit under the row.
+                    Column(Modifier.animateItem(fadeInSpec = tween(260), placementSpec = null, fadeOutSpec = null)) {
                     SwipeToQueue(onQueue = { onEnqueue(track) }) {
                         if (track.isEpisode) {
                             val current = track.uri == nowPlayingUri
@@ -1002,8 +1061,23 @@ fun PlaylistScreen(
                                 !track.uri.startsWith("local:") &&
                                 trackDownload(track) !=
                                 dev.lelonio.square.data.DownloadState.Done,
+                            mixAttributes = if (mixed) state.audioAttributes[track.uri] else null,
                         )
                     }
+                    }
+                    // Between this song and the next, what Spotify's Mix does
+                    // there: the transition saved with the playlist, or its
+                    // automatic one where none was. An item of its own, so it
+                    // sits under the row rather than over it, and is not part
+                    // of the row's swipe.
+                    if (mixed && query.isBlank() && index < visible.lastIndex) {
+                        // By the pair, not the row number: the page's list
+                        // and the playlist the mix was read from need not
+                        // number their rows the same.
+                        val next = visible[index + 1].uri
+                        val transition = state.mix?.transitions
+                            ?.firstOrNull { it.from == track.uri && it.to == next }
+                        TransitionTag(transition)
                     }
                 }
             }
@@ -1075,11 +1149,19 @@ fun PlaylistScreen(
                         }
                     }
                 }
-                items(suggestions, key = { "suggested:" + it.uri }, contentType = { "suggestion" }) { track ->
+                itemsIndexed(suggestions, key = { _, track -> "suggested:" + track.uri }, contentType = { _, _ -> "suggestion" }) { index, track ->
+                    // A song like any other: a tap plays it, a swipe queues it
+                    // and a long press opens its menu. Only the button adds it
+                    // here; a tap that added it, as this once did, gave no way
+                    // to hear a suggestion before taking it.
+                    SwipeToQueue(onQueue = { onEnqueue(track) }) {
                     Row(
                         Modifier
                             .fillMaxWidth()
-                            .clickable { onAddSuggestion(track) }
+                            .combinedClickable(
+                                onClick = { onPlay(suggestions, index, false) },
+                                onLongClick = { onTrackMenu(track) },
+                            )
                             .padding(start = 24.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1119,6 +1201,7 @@ fun PlaylistScreen(
                                 modifier = Modifier.size(20.dp),
                             )
                         }
+                    }
                     }
                 }
             }
@@ -1312,8 +1395,6 @@ fun PlaylistScreen(
                 // turning into another rather than a box arriving.
                 backdrop = pageBackdrop,
                 height = 42.dp,
-                ink = chromeInk,
-                hint = chromeInk.copy(alpha = 0.55f),
                 autoFocus = true,
                 // The writing arrives after the pane has somewhere to put it.
                 contentAlpha = { ((readSearch() - 0.35f) / 0.65f).coerceIn(0f, 1f) },
@@ -1358,14 +1439,18 @@ fun PlaylistScreen(
         }
 
         if (!isArtist) {
-        GlassCapsule(
+        // Round buttons of their own in upstream's blend group, as the
+        // library's header has them: a pressed one swells into its neighbour
+        // and the two melt like drops. As the page scrolls shut, the keep and
+        // the dots shrink away into the search between them.
+        dev.lelonio.square.ui.glass.GlassBlendGroup(
             backdrop = pageBackdrop,
             modifier = Modifier
                 .padding(top = contentPadding.calculateTopPadding() + 8.dp, end = 14.dp)
                 .align(Alignment.TopEnd)
                 // Gone by the time the field is a third open, and faded before
                 // that. Out of the layout rather than merely invisible: an
-                // invisible capsule still takes every touch aimed at the field.
+                // invisible group still takes every touch aimed at the field.
                 .graphicsLayer { alpha = (1f - readSearch() / 0.3f).coerceIn(0f, 1f) }
                 .layout { measurable, constraints ->
                     if (readSearch() >= 0.3f) {
@@ -1376,13 +1461,15 @@ fun PlaylistScreen(
                     }
                 },
         ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            val keep = { (1f - collapseFraction() / SLOT_TRAVEL).coerceIn(0f, 1f) }
             // Keeping the page, first in the row — where the reference puts the
             // one action that changes what your library holds, apart from the
             // controls that only start the music. Absent while the answer is
             // unknown and on the pages the question does not apply to.
             if (state.saved != null && state.kind != MainViewModel.DetailKind.SHOW) {
-                CollapsingSlot(collapseFraction) {
-                CapsuleAction(
+                HeaderAction(
+                    backdrop = pageBackdrop,
                     tint = chromeInk,
                     icon = if (state.saved) {
                         PhosphorIcons.Bold.Check
@@ -1393,9 +1480,9 @@ fun PlaylistScreen(
                         if (state.saved) R.string.remove_from_library else R.string.add_to_library,
                     ),
                     onClick = onToggleSaved,
+                    keep = keep,
+                    gapAfter = true,
                 )
-                }
-                CollapsingSlot(collapseFraction) { CapsuleDivider() }
             }
             // Filtering the list, where the link used to be.
             //
@@ -1404,7 +1491,8 @@ fun PlaylistScreen(
             // the page is open, and the reference gives that the place next to
             // the page's other actions. Sharing moved under the dots, which is
             // where the rest of a page's occasional business already lives.
-            CapsuleAction(
+            HeaderAction(
+                backdrop = pageBackdrop,
                 icon = if (searching) {
                     PhosphorIcons.Bold.X
                 } else {
@@ -1416,16 +1504,19 @@ fun PlaylistScreen(
                     if (!searching) query = ""
                 },
                 tint = chromeInk,
+                // Stays, so its gap goes with the dots after it.
+                gapAfter = true,
+                gapKeep = keep,
             )
-            CollapsingSlot(collapseFraction) { CapsuleDivider() }
-            CollapsingSlot(collapseFraction) {
-                CapsuleAction(
-                    icon = PhosphorIcons.Bold.DotsThree,
-                    description = stringResource(R.string.more),
-                    onClick = onMenu,
-                    tint = chromeInk,
-                )
-            }
+            HeaderAction(
+                backdrop = pageBackdrop,
+                icon = PhosphorIcons.Bold.DotsThree,
+                description = stringResource(R.string.more),
+                onClick = onMenu,
+                tint = chromeInk,
+                keep = keep,
+            )
+        }
         }
         }
 
@@ -1457,7 +1548,8 @@ fun PlaylistScreen(
         // over this, so it can be real glass instead of a dark card.
         GlassChoiceMenu(
             visible = sortOpen,
-            anchor = sortAnchor.leftOf(density),
+            anchor = sortAnchor,
+            trigger = sortTrigger,
             // The page and the rows together, as the library's menu does: the
             // rows' layer alone is transparent between them, and the glass had
             // nothing but empty space to bend.
@@ -1465,24 +1557,29 @@ fun PlaylistScreen(
             onDismiss = { sortOpen = false },
         ) {
             TrackSort.entries.forEach { option ->
-                GlassChoiceItem(stringResource(option.label), selected = option == sort) {
-                    sort = option
-                    onSortChange(option.name)
-                    sortOpen = false
-                }
+                dev.lelonio.square.ui.components.GlassMenuItem(
+                    stringResource(option.label),
+                    selected = option == sort,
+                    onClick = {
+                        sort = option
+                        onSortChange(option.name)
+                        sortOpen = false
+                    },
+                )
             }
-            dev.lelonio.square.ui.components.GlassMenuRule()
+            dev.lelonio.square.ui.components.GlassMenuDivider()
 
             // Deliberately leaves the menu open: the direction is the one choice
             // people flip back and forth to compare, and reopening for each flip
             // makes a sort feel heavy.
-            GlassChoiceItem(
+            dev.lelonio.square.ui.components.GlassMenuItem(
                 stringResource(R.string.sort_descending),
                 selected = descending,
-            ) {
-                descending = !descending
-                onSortDescendingChange(descending)
-            }
+                onClick = {
+                    descending = !descending
+                    onSortDescendingChange(descending)
+                },
+            )
         }
 
     }
@@ -1496,12 +1593,6 @@ fun PlaylistScreen(
  * Menus open leftwards from the control that owns them, because every one of
  * those controls is at the right-hand edge of the screen.
  */
-private fun IntOffset.leftOf(density: androidx.compose.ui.unit.Density): IntOffset {
-    val width = with(density) { CHOICE_MENU_WIDTH.roundToPx() }
-    val gap = with(density) { 8.dp.roundToPx() }
-    return IntOffset((x - width + gap).coerceAtLeast(gap), y + gap)
-}
-
 /**
  * The picture-first header: cover full bleed, everything else on top of it.
  *
@@ -1563,6 +1654,8 @@ private fun DetailHeader(
     onToggleSearch: () -> Unit,
     /** What the header opens at, which the artist page makes taller. */
     heroHeight: Dp = HERO_HEIGHT,
+    /** The page plays as a Spotify Mix; the Play button wears its ring. */
+    mixOn: Boolean = false,
 ) {
     val density = LocalDensity.current
     val heroPx = with(density) { heroHeight.roundToPx() }
@@ -1585,7 +1678,13 @@ private fun DetailHeader(
                 // Gone by the time the header is half closed: below that there
                 // is no room for a cover and a two-line title, and watching them
                 // be squeezed is worse than watching them leave.
-                .graphicsLayer { alpha = (1f - collapse() * 2f).coerceIn(0f, 1f) },
+                .graphicsLayer {
+                    alpha = (1f - collapse() * 2f).coerceIn(0f, 1f)
+                    // Faded per drawing rather than through a buffer: a
+                    // buffer is cut to this column, and a round button grown
+                    // under a finger was cut flat along the bottom (#179).
+                    compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
+                },
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             // The record itself, as an object on the page. The reference draws
@@ -1705,6 +1804,10 @@ private fun DetailHeader(
                 val lightPage = pageColor.luminance() > LIGHT_PAGE_LUMINANCE
                 val playFill = if (lightPage) Color.Black else Color.White
                 val playInk = if (lightPage) Color.White else pageColor
+                // A mixed page plays as a mix, and its button says so: the
+                // page's glass instead of the solid slab, lit by the ring the
+                // official app turns round its own.
+                if (mixOn) MixPlayButton(onPlay = onPlay, backdrop = backdrop, ink = ink, under = pageColor) else
                 Row(
                     Modifier
                         .softShadow(ContinuousCapsule, elevation = 20.dp, spot = 0.32f)
@@ -1815,54 +1918,6 @@ private fun Modifier.growingFromEnd(progress: () -> Float, from: Dp): Modifier =
         )
         layout(full, placeable.height) { placeable.place(full - width, 0) }
     }
-
-/**
- * A part of the header's capsule that leaves once the page is scrolled.
- *
- * Back and search stay for the whole of the page — one is how you leave and the
- * other is how you find a song in a list too long to read. Keeping the record
- * and the rest of its business are things you do while looking at the top of
- * the page, so they go with the top of the page.
- *
- * Faded *and* taken out of the layout. Alpha alone leaves an invisible control
- * still taking every touch that lands on it, and leaves the capsule the width
- * of three buttons with one button in it.
- *
- * The width goes continuously, which is the whole of the motion. It used to be
- * a switch — full width while the icons faded, then nothing on the frame the
- * travel finished — so the capsule spent the scroll as wide as three buttons
- * with one visible in it and then jumped to a circle. The pane is a piece of
- * glass, and a piece of glass that changes size in one frame reads as two
- * different controls.
- *
- * Both ends over the first [SLOT_TRAVEL] of the header's own travel, the way
- * the bottom bar folds: the part that stops being readable first is the part
- * that goes first, and the capsule has finished closing well before the header
- * has. What is left of the box is cropped from both sides, so the icon is
- * squeezed out of the middle rather than sliding into its neighbour.
- */
-@Composable
-private fun CollapsingSlot(collapse: () -> Float, content: @Composable () -> Unit) {
-    val keep = { (1f - collapse() / SLOT_TRAVEL).coerceIn(0f, 1f) }
-    Box(
-        Modifier
-            .graphicsLayer { alpha = keep() }
-            .clipToBounds()
-            .layout { measurable, constraints ->
-                val placeable = measurable.measure(constraints)
-                val width = (placeable.width * keep()).roundToInt()
-                if (width <= 0) {
-                    layout(0, 0) {}
-                } else {
-                    layout(width, placeable.height) {
-                        placeable.place((width - placeable.width) / 2, 0)
-                    }
-                }
-            },
-    ) {
-        content()
-    }
-}
 
 /** How much of the header's travel a departing capsule slot uses up. */
 private const val SLOT_TRAVEL = 0.45f
@@ -2041,7 +2096,13 @@ private fun ArtistHeader(
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 24.dp)
-                .graphicsLayer { alpha = (1f - collapse() * 2f).coerceIn(0f, 1f) },
+                .graphicsLayer {
+                    alpha = (1f - collapse() * 2f).coerceIn(0f, 1f)
+                    // Faded per drawing rather than through a buffer: a
+                    // buffer is cut to this column, and a round button grown
+                    // under a finger was cut flat along the bottom (#179).
+                    compositingStrategy = androidx.compose.ui.graphics.CompositingStrategy.ModulateAlpha
+                },
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             // Set in capitals and as large as the name allows. The reference
@@ -2065,6 +2126,13 @@ private fun ArtistHeader(
                         .heightIn(max = LOGO_HEIGHT),
                 )
             } else {
+                val appContext = LocalContext.current.applicationContext
+                val serif by remember(appContext) {
+                    (appContext as dev.lelonio.square.SquareApplication).preferences.serifArtistNames
+                }.collectAsStateWithLifecycle()
+                // Larger in the serif: the face is narrow and light, and at
+                // the sans's size it reads a step smaller.
+                val scale = if (serif) 1.18f else 1f
                 Text(
                     // As the artist spells it. Setting it in capitals was an
                     // imitation of the drawn names the catalogue supplies for
@@ -2074,8 +2142,16 @@ private fun ArtistHeader(
                     // loses the spelling the artist chose.
                     text = name,
                     style = MaterialTheme.typography.displaySmall.copy(
-                        fontSize = nameSize(name),
-                        lineHeight = nameSize(name) * 1.04f,
+                        // A serif set for the page, as a magazine sets a name
+                        // across a portrait; see InstrumentSerif. The app's own
+                        // face when the listener turned it off in Settings.
+                        fontFamily = if (serif) {
+                            dev.lelonio.square.ui.theme.InstrumentSerif
+                        } else {
+                            MaterialTheme.typography.displaySmall.fontFamily
+                        },
+                        fontSize = nameSize(name) * scale,
+                        lineHeight = nameSize(name) * scale,
                         // The photo behind it is somebody's face and cannot be
                         // relied on for contrast. A soft shadow costs nothing
                         // and keeps the name readable over a white shirt.
@@ -2092,7 +2168,7 @@ private fun ArtistHeader(
                             18f,
                         ),
                     ),
-                    fontWeight = FontWeight.Black,
+                    fontWeight = FontWeight.Normal,
                     // The name sits partly on the photograph and partly on the
                     // page, so it takes the page's ink rather than a fixed
                     // white: on a light page a white name over a pale ground is
@@ -2316,7 +2392,7 @@ private fun LatestReleaseCard(
  * inventing a day it did not come out on.
  */
 @Composable
-private fun releaseDateLabel(date: String): String {
+internal fun releaseDateLabel(date: String): String {
     if (date.isBlank()) return ""
     return runCatching {
         when (date.length) {
@@ -2394,61 +2470,64 @@ private fun Modifier.heroCollapse(
  * the pane is a shade lighter than what it lies on, and a bright rim where the
  * light would catch it.
  */
-/** The hairline between two actions in the capsule above. */
-@Composable
-private fun CapsuleDivider() {
-    Box(
-        Modifier
-            .height(20.dp)
-            .width(1.dp)
-            .background(Color.White.copy(alpha = 0.22f)),
-    )
-}
+/** The gap between two of the header's round buttons, as in the library. */
+private val HEADER_ACTION_GAP = 8.dp
 
+/**
+ * One of the round glass buttons at the top right of a page.
+ *
+ * [keep] shrinks it whole, glass and all, as the page scrolls shut: the blend
+ * group draws the glass from where the button is laid out, so it is the
+ * layout that shrinks, not a picture of it. [gapAfter] puts the library's gap
+ * after it, shrinking with [gapKeep] (or [keep]) too.
+ */
 @Composable
-private fun GlassCapsule(
+private fun HeaderAction(
     backdrop: Backdrop,
-    modifier: Modifier = Modifier,
-    content: @Composable RowScope.() -> Unit,
-) {
-    val shape = RoundedCornerShape(percent = 50)
-    Row(
-        modifier
-            .height(42.dp)
-            .clip(shape)
-            .liquidGlass(
-                config = dev.lelonio.square.ui.glass.LocalGlassEffectConfig.current,
-                shape = shape,
-                blurRadiusDp = dev.lelonio.square.ui.glass.LocalGlassEffectConfig.current.blurRadius,
-                ownBackdrop = backdrop,
-            )
-            // The rim comes with the material now; this is the drawn edge that
-            // separates the two halves' pane from the artwork behind it.
-            .border(0.6.dp, Color.White.copy(alpha = 0.30f), shape),
-        verticalAlignment = Alignment.CenterVertically,
-        content = content,
-    )
-}
-
-/** One half of [GlassCapsule], sized so the two halves are the same target. */
-@Composable
-private fun CapsuleAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     description: String,
     onClick: () -> Unit,
     tint: Color = Color.White,
+    keep: () -> Float = { 1f },
+    gapAfter: Boolean = false,
+    gapKeep: () -> Float = keep,
 ) {
-    Box(
-        Modifier
-            .size(width = 46.dp, height = 42.dp)
-            .pressable(onClick, pressedScale = 0.92f),
-        contentAlignment = Alignment.Center,
+    LiquidButton(
+        onClick = onClick,
+        backdrop = backdrop,
+        modifier = Modifier.layout { measurable, constraints ->
+            val full = 42.dp.roundToPx()
+            val k = keep()
+            val side = (full * k).roundToInt()
+            val gap = if (gapAfter) (HEADER_ACTION_GAP.toPx() * gapKeep()).roundToInt() else 0
+            if (side <= 0) {
+                // Placed at nothing rather than left out: the blend group
+                // draws from the last place a button was laid out, and one
+                // that is simply dropped leaves a speck of glass behind.
+                val placeable = measurable.measure(androidx.compose.ui.unit.Constraints.fixed(0, 0))
+                layout(gap, full) { placeable.place(0, full / 2) }
+            } else {
+                val placeable = measurable.measure(
+                    androidx.compose.ui.unit.Constraints.fixed(side, side),
+                )
+                layout(side + gap, full) { placeable.place(0, (full - side) / 2) }
+            }
+        },
+        contentHeight = 42.dp,
+        contentPadding = 0.dp,
     ) {
         Icon(
             icon,
             contentDescription = description,
             tint = tint,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier
+                .size(20.dp)
+                .graphicsLayer {
+                    val k = keep()
+                    alpha = k
+                    scaleX = k
+                    scaleY = k
+                },
         )
     }
 }
@@ -2523,16 +2602,16 @@ private fun CircleAction(
     LiquidButton(
         onClick = onClick,
         backdrop = backdrop,
-        // See GlassCapsule: over the page's flat colour the refraction has
-        // nothing to bend, and only the film and the rim say this is glass.
-        modifier = Modifier
-            .size(size)
-            // A film of its own over the glass. The reference's round controls
-            // read as pale discs against the photograph rather than as holes
-            // cut in it, and refraction alone cannot do that over a picture as
-            // dark as most artist photographs are.
-            .background(Color.White.copy(alpha = 0.17f), CircleShape)
-            .border(0.6.dp, Color.White.copy(alpha = 0.26f), CircleShape),
+        // Over the page's flat colour the refraction has nothing to bend,
+        // and only the film and the rim say this is glass.
+        modifier = Modifier.size(size),
+        // A film of its own over the glass. The reference's round controls
+        // read as pale discs against the photograph rather than as holes cut
+        // in it, and refraction alone cannot do that over a picture as dark as
+        // most artist photographs are. Inside the glass, so it grows with it
+        // under a finger: painted on the button's place instead, it stayed
+        // behind as a smaller disc inside the grown one (#179).
+        surfaceColor = Color.White.copy(alpha = 0.17f),
         contentHeight = size,
         contentPadding = 0.dp,
     ) {
@@ -2713,11 +2792,18 @@ private fun SectionHeader(
     large: Boolean = false,
     onSortOpen: (Boolean) -> Unit,
     /** Where the sort button is, for the menu drawn above the list. */
-    onAnchor: (IntOffset) -> Unit,
+    onAnchor: (androidx.compose.ui.unit.IntRect) -> Unit,
+    /** The sort button's handover to its menu; see GlassChoiceMenu. */
+    sortTrigger: dev.lelonio.square.ui.components.GlassMenuTrigger? = null,
+    /** What the sort button's glass reads. */
+    backdrop: Backdrop? = null,
     /** Whether there is more of this section than the page is showing. */
     expandable: Boolean = false,
     expanded: Boolean = false,
     onToggle: () -> Unit = {},
+    /** The page's Spotify Mix, on or off; null where there is none. */
+    mix: Boolean? = null,
+    onToggleMix: () -> Unit = {},
 ) {
     Row(
         Modifier
@@ -2774,25 +2860,25 @@ private fun SectionHeader(
         }
         }
 
-        IconButton(
-            onClick = { onSortOpen(true) },
-            modifier = Modifier.onGloballyPositioned {
-                val root = it.boundsInRoot()
-                onAnchor(IntOffset(root.left.toInt(), root.bottom.toInt()))
-            },
-        ) {
-            run {
-                Icon(
-                    PhosphorIcons.Bold.ArrowsDownUp,
-                    contentDescription = stringResource(R.string.sort),
-                    tint = if (sort == TrackSort.ORIGINAL) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    },
-                    modifier = Modifier.size(20.dp),
-                )
-            }
+        if (mix != null) MixPill(on = mix, onClick = onToggleMix, backdrop = backdrop)
+
+        // A mixed playlist plays in its own order, so there is nothing to sort
+        // while the mix is on; see `mixed` where the list is built.
+        if (mix != true && backdrop != null) {
+            // Upstream's GlassPullDownButton, which the sort menu grows out of.
+            dev.lelonio.square.ui.components.GlassPullDownButton(
+                icon = PhosphorIcons.Bold.ArrowsDownUp,
+                semanticLabel = stringResource(R.string.sort),
+                onOpen = { onSortOpen(true) },
+                onAnchor = onAnchor,
+                backdrop = backdrop,
+                trigger = sortTrigger,
+                ink = if (sort == TrackSort.ORIGINAL) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+            )
         }
     }
 }
@@ -2952,6 +3038,8 @@ private fun TrackRow(
      * missing ones are exactly what they might want to download later.
      */
     unavailable: Boolean = false,
+    /** Tempo and key, on a page playing as a Spotify Mix; see Mixes. */
+    mixAttributes: dev.lelonio.square.playback.Mixes.Attributes? = null,
 ) {
     val shape = RoundedCornerShape(14.dp)
     // Everything in the row fades together, artwork included, so it reads as
@@ -2969,7 +3057,7 @@ private fun TrackRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 18.dp, vertical = 2.dp)
+            .padding(horizontal = 18.dp, vertical = 1.dp)
             // The playing row lifts onto its own card. With covers gone from the
             // list, a tint alone was too quiet to find while scrolling.
             .clip(shape)
@@ -3000,7 +3088,7 @@ private fun TrackRow(
                 },
             )
             .graphicsLayer { alpha = dim }
-            .padding(horizontal = 12.dp, vertical = 11.dp),
+            .padding(horizontal = 12.dp, vertical = if (numbered) 7.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         // The record, not the row number. A list of covers is scanned by
@@ -3010,7 +3098,7 @@ private fun TrackRow(
         Box(contentAlignment = Alignment.Center) {
             if (numbered) {
                 Box(
-                    Modifier.size(width = 30.dp, height = 46.dp),
+                    Modifier.size(width = 30.dp, height = ROW_ART),
                     contentAlignment = Alignment.Center,
                 ) {
                     if (isCurrent) {
@@ -3032,14 +3120,14 @@ private fun TrackRow(
             Artwork(
                 url = track.artworkUrl,
                 title = track.name,
-                modifier = Modifier.size(46.dp),
+                modifier = Modifier.size(COVER_ART),
                 corner = 8.dp,
-                decodeSize = 46.dp,
+                decodeSize = COVER_ART,
             )
             if (isCurrent) {
                 Box(
                     Modifier
-                        .size(46.dp)
+                        .size(COVER_ART)
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color.Black.copy(alpha = 0.45f)),
                     contentAlignment = Alignment.Center,
@@ -3134,6 +3222,8 @@ private fun TrackRow(
             }
         }
 
+        if (mixAttributes != null) MixTag(mixAttributes)
+
         IconButton(onClick = onMenu, modifier = Modifier.size(32.dp)) {
             Icon(
                 PhosphorIcons.Bold.DotsThree,
@@ -3144,6 +3234,165 @@ private fun TrackRow(
         }
     }
 }
+
+/**
+ * The switch for a playlist's Spotify Mix, as the official app draws it: a
+ * pill with the mixer's sliders and the word, its rim lit while it is on.
+ */
+@Composable
+private fun MixPill(
+    on: Boolean,
+    onClick: () -> Unit,
+    backdrop: dev.lelonio.square.ui.glass.backdrop.Backdrop?,
+) {
+    val accent = MaterialTheme.colorScheme.primary
+    // Upstream's GlassChip, its icon and label in the accent while it is on,
+    // as the official app lights it; the app's page where nothing is handed.
+    dev.lelonio.square.ui.components.FilterChip(
+        label = stringResource(R.string.mix),
+        selected = on,
+        onClick = onClick,
+        backdrop = backdrop ?: dev.lelonio.square.ui.glass.LocalAppBackdrop.current,
+        icon = PhosphorIcons.Regular.SlidersHorizontal,
+        ink = if (on) accent else Color.Unspecified,
+        modifier = Modifier
+            .padding(end = 4.dp)
+            .semantics {
+                role = androidx.compose.ui.semantics.Role.Switch
+                stateDescription = if (on) "on" else "off"
+            },
+    )
+}
+
+/**
+ * A song's tempo and key, at the end of its row on a mixed page: the number
+ * over the Camelot key, which is drawn in the colour of its place on the wheel,
+ * as the official app does.
+ */
+@Composable
+private fun MixTag(attributes: dev.lelonio.square.playback.Mixes.Attributes) {
+    Column(
+        Modifier.padding(start = 8.dp, end = 2.dp),
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        Text(
+            stringResource(R.string.mix_bpm, attributes.bpm.roundToInt()),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        if (attributes.camelot.isNotEmpty()) {
+            val color = camelotColor(attributes.camelot)
+            Text(
+                attributes.camelot,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = if (color.luminance() > 0.5f) Color.Black else Color.White,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(color)
+                    .padding(horizontal = 5.dp, vertical = 1.dp),
+            )
+        }
+    }
+}
+
+/**
+ * The Camelot wheel's colour for a key: twelve hues round the wheel, the
+ * minor keys (A) a shade deeper than their major (B) neighbours.
+ */
+private fun camelotColor(camelot: String): Color {
+    val number = camelot.dropLast(1).toIntOrNull()?.coerceIn(1, 12) ?: return Color.Gray
+    val minor = camelot.endsWith("A", ignoreCase = true)
+    val hue = ((number - 1) * 30f + 60f) % 360f
+    return Color.hsv(hue, if (minor) 0.62f else 0.48f, if (minor) 0.86f else 0.95f)
+}
+
+/**
+ * What happens between two songs on a mixed page, under the first of them:
+ * the transition saved with the playlist, as how long the two overlap, or
+ * "Auto" where Spotify's own automatic transition applies.
+ */
+@Composable
+private fun TransitionTag(transition: dev.lelonio.square.playback.Mixes.Transition?) {
+    val ink = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        Modifier
+            .padding(start = ROW_TEXT_INDENT, top = 0.dp, bottom = 4.dp)
+            .clip(ContinuousCapsule)
+            .background(ink.copy(alpha = 0.10f))
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(
+            if (transition != null) PhosphorIcons.Regular.Waveform else PhosphorIcons.Regular.Sparkle,
+            contentDescription = null,
+            tint = if (transition != null) ink else MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(13.dp),
+        )
+        Text(
+            if (transition != null) {
+                stringResource(R.string.mix_overlap, ((transition.fadeMs + 500) / 1000).toInt().coerceAtLeast(1))
+            } else {
+                stringResource(R.string.mix_auto)
+            },
+            style = MaterialTheme.typography.labelMedium,
+            color = ink,
+        )
+    }
+}
+
+
+
+
+/** Where a transition sits under its row: in line with the row's text. */
+private val ROW_TEXT_INDENT = 90.dp
+
+/**
+ * The Play button of a page playing as a mix: the same glass as the round
+ * controls either side of it, with the mix's ring turning round its rim.
+ */
+@Composable
+private fun MixPlayButton(onPlay: () -> Unit, backdrop: Backdrop, ink: Color, under: Color) {
+    // The page's glass, with the Mix's light moving inside it in the page's
+    // own colours, as the player's play button has it; see MixAurora.
+    LiquidButton(
+        onClick = onPlay,
+        backdrop = backdrop,
+        // Inside the glass, as CircleAction's.
+        surfaceColor = Color.White.copy(alpha = 0.17f),
+        contentHeight = 50.dp,
+        contentPadding = 0.dp,
+    ) {
+        Box(Modifier.height(50.dp), contentAlignment = Alignment.Center) {
+            androidx.compose.runtime.CompositionLocalProvider(
+                dev.lelonio.square.ui.player.LocalMixColors provides listOf(under),
+            ) {
+                dev.lelonio.square.ui.player.MixAurora(Modifier.matchParentSize(), shape = ContinuousCapsule)
+            }
+            Row(
+                Modifier.padding(horizontal = 28.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    PhosphorIcons.Fill.Play,
+                    contentDescription = null,
+                    tint = ink,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    stringResource(R.string.play),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = ink,
+                    modifier = Modifier.padding(start = 8.dp),
+                )
+            }
+        }
+    }
+}
+
 
 /**
  * What can be done with one track, without leaving the list.
@@ -3463,3 +3712,21 @@ private const val LIGHT_PAGE_LUMINANCE = 0.45f
 
 /** Room below the header for the Play button's shadow; see heroCollapse. */
 private val PLAY_SHADOW_ROOM = 48.dp
+
+/**
+ * The height of a numbered row's number, which sets a record's rows.
+ *
+ * At 72dp a record's rows were far apart for a list of titles and times, and
+ * the reference packs them tighter; at 52dp they ran into each other. 60dp,
+ * this and 7dp either side, is between the two.
+ */
+private val ROW_ART = 44.dp
+
+/**
+ * The cover at the start of a playlist's row.
+ *
+ * A row with a picture in it needs more room than a numbered one: brought down
+ * to a record's 60dp, covers sat edge to edge and the list read as one strip.
+ * With 10dp either side this is 68dp, a little under the 72dp it was.
+ */
+private val COVER_ART = 46.dp

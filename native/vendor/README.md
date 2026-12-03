@@ -111,17 +111,29 @@ when the session does.
 
 A refusal is also reported, through `on_playback_refusal`, so the app can say
 why a song is not starting instead of leaving it at the start with no time on
-it. Only refusals that land within a minute of the player asking for a key are
-reported, once for a run of them, and the next key that comes back is reported
-as the end of it. Downloads refused while nothing is playing say nothing. When
-no key at all has come back since the app started and the refusals have gone on
-for two minutes, the refusal is reported as the account's instead: Spotify
-refuses every key to some accounts (librespot#1649), and for those waiting a few
-minutes is the wrong advice.
+it. Only refusals that land within ninety seconds of the player asking for a
+key are reported, once for a run of them, and the next key that comes back is
+reported as the end of it. Downloads refused while nothing is playing say
+nothing. When no key at all has come back since the app started and the
+refusals have gone on for seventy seconds, the refusal is reported as the
+account's instead: Spotify refuses every key to some accounts (librespot#1649),
+and for those waiting a few minutes is the wrong advice. The window is longer
+than the burst Spotify refuses for, about a minute, and short enough that the
+refusals one press of play produces reach it; at two minutes they did not, and
+an account refused every key was told to wait.
 
 And a reply of the wrong size is refused rather than trusted. Upstream copies
 the key with `copy_from_slice` and reads the error code by index, both of which
 panic on a short packet, on the task that reads every packet of the session.
+
+#### 6. `src/cache.rs`: credentials are replaced, never emptied
+
+Upstream writes the credentials file with `File::create`, which empties it
+before the new contents are written. A process killed between the two, which
+installing an update does, leaves an empty file, and with it a device that
+cannot log in and says only that it is offline. The new contents are written to
+a file beside it and renamed over it, so the old one stays whole until the new
+one is.
 
 ### Maintenance
 
@@ -216,8 +228,10 @@ second, the engine moves to the next one, and that one is refused too. Nothing
 in the log says the word key.
 
 A refusal or a timeout now ends the load, which puts it on the retry path with
-the rest, and says so if it still cannot be played. Any other key failure keeps
-upstream's behaviour, since a genuinely unencrypted file has to go on playing.
+the rest, and says so if it still cannot be played. So does a key lost because
+the session went away mid-request, which answers "channel closed". Any other key
+failure keeps upstream's behaviour, since a genuinely unencrypted file has to go
+on playing.
 See also the retry in `librespot-core`'s `audio_key.rs`, which is what tries a
 refused key again before it gets this far.
 
@@ -240,6 +254,25 @@ sound, whether the wait was half a second or ten, where the crossfade's two
 halves go on sharing one clock as before.
 
 Zero, the default, leaves every one of these paths as upstream has it.
+
+### The patch: a mixed playlist's transitions
+
+A playlist mixed in Spotify's own app keeps, on the row a transition starts
+from, where the song hands over, where the next comes in and how long the two
+overlap (read by the app; see `catalog::playlist_mix`). `Player::set_mix_plan`
+gives the player the one transition that is next. While the song it names is
+playing, its end is announced at the transition's point instead of a
+crossfade's length before the end, whatever the crossfade setting, and the
+fade lasts as long as the transition says. The song it goes into, loaded from
+the start, starts at the transition's point instead.
+
+When the transition is beatmatched, the incoming song plays at the speed the
+recipe gives it for the overlap and eases back to its own over eight seconds
+(`TempoRamp`). It is resampled, turntable-style, so its key moves with its
+tempo, by about a semitone at a typical 6%.
+
+The markers are `LOCAL PATCH` around `MixPlan`, `mix_plan`, `mix_fade_ms` and
+`tempo` in `src/player.rs`.
 
 ### The patch: the DJ talks between the tracks
 
@@ -264,6 +297,19 @@ line: those are not dissolved into the next, since the crossfade would run the
 music under the DJ talking. Every other track of a DJ queue crossfades as usual.
 
 Nothing changes while `set_narrating` is off, which is the default.
+
+#### A streamed track's key, for playing it again from the cache offline
+
+`PlayerConfig::heard` is told, for every streamed track whose key came back,
+the path of its file in the audio cache, the key, the format, the file's size
+and the metadata a download carries. The cache keeps the encrypted file and
+nothing else, so without the key a song heard a minute ago would not play with
+no connection. The engine writes these next to the downloads
+(`downloads::remember_heard`) and the download lookup falls back on them when
+the cached file is still there at its full size; such a track then loads
+through the download path. Unlike the session's own memory of keys (see
+librespot-core, patch 5) these are written to disk, as a download's key
+already is.
 
 ### Maintenance
 

@@ -51,6 +51,7 @@ import com.adamglin.phosphoricons.Regular
 import com.adamglin.phosphoricons.regular.ArrowLeft
 import com.adamglin.phosphoricons.regular.Check
 import com.adamglin.phosphoricons.regular.TextAa
+import com.adamglin.phosphoricons.regular.TextItalic
 import com.adamglin.phosphoricons.regular.ArrowUpRight
 import com.adamglin.phosphoricons.regular.CaretDown
 import com.adamglin.phosphoricons.regular.CaretRight
@@ -83,6 +84,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.tween
 import com.adamglin.phosphoricons.regular.DeviceMobile
 import com.adamglin.phosphoricons.regular.Moon
+import com.adamglin.phosphoricons.regular.CircleHalf
+import com.adamglin.phosphoricons.regular.FolderOpen
 import com.adamglin.phosphoricons.regular.Sun
 import com.adamglin.phosphoricons.regular.Package
 import com.adamglin.phosphoricons.regular.FilmStrip
@@ -99,6 +102,7 @@ import com.adamglin.phosphoricons.regular.Gear
 import com.adamglin.phosphoricons.regular.BatteryCharging
 import com.adamglin.phosphoricons.regular.Broom
 import com.adamglin.phosphoricons.regular.ArrowsInLineHorizontal
+import com.adamglin.phosphoricons.regular.Pause
 import com.adamglin.phosphoricons.regular.Playlist
 import androidx.compose.foundation.layout.fillMaxHeight
 import com.adamglin.phosphoricons.regular.Trash
@@ -434,6 +438,11 @@ fun SettingsScreen(
             BackendSection()
         }
 
+        if (shown == SettingsPage.Playback && showSpotify && "sound" in openGroups &&
+            dev.lelonio.square.playback.soloist.SoloistRuntime.isSupported(context)) groupItem("engine", Group.SOUND) {
+            EngineSection()
+        }
+
         if (shown == SettingsPage.Account) item("youtube-account") {
             YouTubeAccountSection(
                 onSignIn = onYouTubeSignIn,
@@ -450,10 +459,13 @@ fun SettingsScreen(
             StorageChart()
         }
 
-        if (shown == SettingsPage.Downloads && showSpotify && !sdkPlayback) groupHeading(Group.DOWNLOADS, open = "downloads" in openGroups) { toggleGroup("downloads") }
+        if (shown == SettingsPage.Downloads && !sdkPlayback) groupHeading(Group.DOWNLOADS, open = "downloads" in openGroups) { toggleGroup("downloads") }
 
-        if (shown == SettingsPage.Downloads && showSpotify && !sdkPlayback && "downloads" in openGroups) groupItem("downloads", Group.DOWNLOADS) {
-            DownloadsSection(backdrop)
+        // For YouTube Music too: its downloads wait for Wi-Fi like Spotify's,
+        // and with the section hidden there was no way to say they need not
+        // (#153). Only the parts that are Spotify's own stay with Spotify.
+        if (shown == SettingsPage.Downloads && !sdkPlayback && "downloads" in openGroups) groupItem("downloads", Group.DOWNLOADS) {
+            DownloadsSection(backdrop, spotify = showSpotify)
         }
 
         // The bitrate is librespot's; ExoPlayer takes what YouTube serves.
@@ -497,6 +509,25 @@ fun SettingsScreen(
                     color = InkDim,
                     modifier = Modifier.padding(start = ROW_TEXT_START, end = 18.dp, bottom = 14.dp),
                 )
+                // Spotify's engine keeps its own audio focus; YouTube Music's
+                // player is ExoPlayer's, which handles focus as one whole.
+                if (showSpotify) {
+                    val pauseForOthers by prefs.pauseForOtherApps.collectAsStateWithLifecycle()
+                    RowDivider()
+                    DownloadSwitch(
+                        label = stringResource(R.string.pause_for_other_apps),
+                        checked = pauseForOthers,
+                        backdrop = backdrop,
+                        icon = PhosphorIcons.Regular.Pause,
+                        onChange = prefs::setPauseForOtherApps,
+                    )
+                    Text(
+                        stringResource(R.string.pause_for_other_apps_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = InkDim,
+                        modifier = Modifier.padding(start = ROW_TEXT_START, end = 18.dp, bottom = 14.dp),
+                    )
+                }
                 // Only where it does anything: SponsorBlock knows YouTube videos.
                 if (!showSpotify) {
                     val sponsorBlock by prefs.sponsorBlock.collectAsStateWithLifecycle()
@@ -520,6 +551,10 @@ fun SettingsScreen(
 
         if (shown == SettingsPage.Playback && !sdkPlayback && "listening" in openGroups) groupItem("crossfade", Group.LISTENING) {
             CrossfadeSection(backdrop)
+        }
+
+        if (shown == SettingsPage.Playback && showSpotify && "listening" in openGroups) groupItem("normalisation", Group.LISTENING) {
+            NormalisationSection()
         }
 
         // Autoplay: automatically append similar tracks when queue reaches the end.
@@ -561,6 +596,13 @@ fun SettingsScreen(
             PreferredLyricsSection(showSpotify)
         }
 
+        // Where the phone's own .lrc files are; needed from Android 13 (#158).
+        if (shown == SettingsPage.Playback && "lyrics" in openGroups &&
+            android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU
+        ) groupItem("lyrics-folder", Group.LYRICS) {
+            LyricsFolderSection()
+        }
+
         // Spicy Lyrics is asked by Spotify track id, so only on that source.
         if (shown == SettingsPage.Playback && showSpotify && "lyrics" in openGroups) groupItem("spicy-lyrics", Group.LYRICS) {
             SpicyLyricsSection()
@@ -581,7 +623,7 @@ fun SettingsScreen(
 
         if (shown == SettingsPage.Playback && "covers" in openGroups) groupEnd(Group.COVERS)
 
-        if (shown == SettingsPage.Downloads && showSpotify && !sdkPlayback && "downloads" in openGroups) groupEnd(Group.DOWNLOADS)
+        if (shown == SettingsPage.Downloads && !sdkPlayback && "downloads" in openGroups) groupEnd(Group.DOWNLOADS)
 
         if (shown == SettingsPage.Downloads) groupHeading(Group.CLEANUP, open = "cleanup" in openGroups) { toggleGroup("cleanup") }
 
@@ -681,6 +723,28 @@ fun SettingsScreen(
                         },
                     ) { store.setThemeMode(choice) }
                 }
+                // True black under the dark theme, for OLED screens (#139).
+                val pureBlack by store.pureBlack.collectAsStateWithLifecycle()
+                RowDivider()
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { store.setPureBlack(!pureBlack) }
+                        .padding(start = 18.dp, end = 12.dp, top = 12.dp, bottom = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    RowIcon(PhosphorIcons.Regular.CircleHalf)
+                    Column(Modifier.weight(1f)) {
+                        Text(stringResource(R.string.theme_pure_black), style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            stringResource(R.string.theme_pure_black_note),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = InkDim,
+                        )
+                    }
+                    PlainToggle(checked = pureBlack, onChange = store::setPureBlack)
+                }
             }
         }
 
@@ -711,6 +775,7 @@ fun SettingsScreen(
                 (context.applicationContext as dev.lelonio.square.SquareApplication).preferences
             }
             val systemFont by store.systemFont.collectAsStateWithLifecycle()
+            val serifNames by store.serifArtistNames.collectAsStateWithLifecycle()
             Section(stringResource(R.string.font_title)) {
                 DownloadSwitch(
                     label = stringResource(R.string.font_system),
@@ -718,6 +783,14 @@ fun SettingsScreen(
                     backdrop = backdrop,
                     icon = PhosphorIcons.Regular.TextAa,
                     onChange = store::setSystemFont,
+                )
+                RowDivider()
+                DownloadSwitch(
+                    label = stringResource(R.string.font_serif_artists),
+                    checked = serifNames,
+                    backdrop = backdrop,
+                    icon = PhosphorIcons.Regular.TextItalic,
+                    onChange = store::setSerifArtistNames,
                 )
             }
         }
@@ -820,32 +893,7 @@ fun SettingsScreen(
                     ) {
                         Text(GITHUB_USER, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            GITHUB_URL.removePrefix("https://"),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = InkDim,
-                        )
-                    }
-                    Icon(
-                        PhosphorIcons.Regular.ArrowUpRight,
-                        contentDescription = null,
-                        tint = InkDim,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                RowDivider()
-                // Beside the name rather than under About: it is about the
-                // person who makes the app, not about the build.
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { uriHandler.openUri(KOFI_URL) }
-                        .padding(horizontal = 18.dp, vertical = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(stringResource(R.string.support_development), style = MaterialTheme.typography.titleMedium)
-                        Text(
-                            KOFI_URL.removePrefix("https://"),
+                            REPO_URL.removePrefix("https://"),
                             style = MaterialTheme.typography.bodySmall,
                             color = InkDim,
                         )
@@ -872,7 +920,7 @@ fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 Text(
-                    "Square ${BuildConfig.VERSION_NAME}",
+                    "Zaswix beats ${BuildConfig.VERSION_NAME}",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold,
                 )
@@ -912,12 +960,6 @@ fun SettingsScreen(
         if (shown == SettingsPage.About && "help" in openGroups) groupItem("help", Group.HELP) {
             val uriHandler = LocalUriHandler.current
             Section(stringResource(R.string.help_feedback)) {
-                ActionRow(
-                    stringResource(R.string.telegram_community),
-                    destructive = false,
-                    icon = PhosphorIcons.Regular.TelegramLogo,
-                ) { uriHandler.openUri(TELEGRAM_COMMUNITY_URL) }
-                RowDivider()
                 ActionRow(
                     stringResource(R.string.help_discussions),
                     destructive = false,
@@ -1347,6 +1389,85 @@ private fun BackendSection() {
 }
 
 /**
+ * Which player plays Spotify: librespot, or Spotify's own Soloist.
+ *
+ * librespot needs nothing and is what downloads go through. Soloist needs
+ * three things a listener does once, shown here as steps: their own key from
+ * Spotify's developer dashboard, the binary from Spotify's CDN, and a sign-in
+ * from the Spotify app, which sees "Square" on the network. Signed in, Soloist
+ * becomes the engine.
+ */
+@Composable
+private fun EngineSection() {
+    val soloist = rememberSoloistSetup()
+    // Soloist's three steps, a screen each, over the settings: opened by
+    // choosing it while it is not set up yet, or from its row afterwards.
+    var guide by remember { mutableStateOf(false) }
+    if (guide) dev.lelonio.square.ui.onboarding.SoloistGuide(onClose = { guide = false })
+    val ready = soloist.savedKey.isNotEmpty() && soloist.installed && soloist.signedIn
+
+    Section(stringResource(R.string.engine)) {
+        ChoiceRow(stringResource(R.string.engine_librespot), selected = !soloist.chosen) { soloist.choose(false) }
+        RowDivider()
+        ChoiceRow(stringResource(R.string.engine_soloist), selected = soloist.chosen) {
+            soloist.choose(true)
+            if (!ready) guide = true
+        }
+        RowDivider()
+        Text(
+            stringResource(R.string.engine_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = InkDim,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+        )
+        if (!soloist.chosen) return@Section
+
+        // Given up on for now: said, with the way back.
+        soloist.failed?.let { reason ->
+            RowDivider()
+            Text(
+                stringResource(R.string.soloist_failed, reason),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+            )
+            RowDivider()
+            ActionRow(stringResource(R.string.soloist_retry), destructive = false) { soloist.choose(true) }
+        }
+
+        // Where it is, in a line, and the steps again from here.
+        RowDivider()
+        Text(
+            when {
+                ready -> soloistAccountStatus(soloist)
+                soloist.savedKey.isEmpty() -> stringResource(R.string.soloist_key_note)
+                !soloist.installed -> soloistDownloadStatus(soloist)
+                else -> soloistAccountStatus(soloist)
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = InkDim,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+        )
+        if (ready) {
+            Text(
+                soloistDownloadStatus(soloist),
+                style = MaterialTheme.typography.bodySmall,
+                color = InkDim,
+                modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
+            )
+        }
+        RowDivider()
+        ActionRow(stringResource(R.string.soloist_setup), destructive = false, icon = PhosphorIcons.Regular.ArrowUpRight) {
+            guide = true
+        }
+        if (soloist.installed && soloist.download !is dev.lelonio.square.playback.soloist.SoloistDownload.Progress.Running) {
+            RowDivider()
+            ActionRow(stringResource(R.string.soloist_check_update), destructive = false, onClick = soloist.fetch)
+        }
+    }
+}
+
+/**
  * The Google account YouTube Music reads a library with.
  *
  * Only shown while that backend is the active one: on Spotify it would be an
@@ -1602,6 +1723,40 @@ private fun CrossfadeSection(backdrop: Backdrop) {
 }
 
 @Composable
+private fun NormalisationSection() {
+    val context = LocalContext.current
+    val preferences = remember(context) {
+        (context.applicationContext as dev.lelonio.square.SquareApplication).preferences
+    }
+    val chosen by preferences.normalisationDb.collectAsStateWithLifecycle()
+
+    Section(stringResource(R.string.normalisation)) {
+        dev.lelonio.square.data.Normalisation.STEPS.forEachIndexed { index, db ->
+            if (index > 0) RowDivider()
+            ChoiceRow(
+                label = stringResource(
+                    when (db) {
+                        dev.lelonio.square.data.Normalisation.OFF -> R.string.normalisation_off
+                        -5 -> R.string.normalisation_quiet
+                        0 -> R.string.normalisation_normal
+                        3 -> R.string.normalisation_loud
+                        else -> R.string.normalisation_louder
+                    },
+                ),
+                selected = db == chosen,
+            ) { preferences.setNormalisationDb(db) }
+        }
+        RowDivider()
+        Text(
+            stringResource(R.string.normalisation_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = InkDim,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+        )
+    }
+}
+
+@Composable
 private fun QualitySection() {
     val context = LocalContext.current
     val store = remember(context) {
@@ -1796,6 +1951,75 @@ private fun PreferredLyricsSection(showSpotify: Boolean) {
     }
 }
 
+/**
+ * The music folder `.lrc` files are read from, beside their songs.
+ *
+ * Only from Android 13, where the audio permission stopped reaching files that
+ * are not audio; before that they are read without asking. See LocalLyrics.
+ */
+@Composable
+private fun LyricsFolderSection() {
+    val context = LocalContext.current
+    val store = remember(context) {
+        (context.applicationContext as dev.lelonio.square.SquareApplication).preferences
+    }
+    val folder by store.lyricsFolder.collectAsStateWithLifecycle()
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { tree ->
+        if (tree == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                tree,
+                android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        }
+        // Let go of the folder this replaces, so the grants do not pile up.
+        folder.takeIf { it.isNotBlank() && it != tree.toString() }?.let { old ->
+            runCatching {
+                context.contentResolver.releasePersistableUriPermission(
+                    android.net.Uri.parse(old),
+                    android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
+        }
+        store.setLyricsFolder(tree.toString())
+    }
+    // "primary:Music" reads as "Music"; the root of a card as its name.
+    val name = remember(folder) {
+        folder.takeIf { it.isNotBlank() }?.let { uri ->
+            runCatching {
+                android.provider.DocumentsContract.getTreeDocumentId(android.net.Uri.parse(uri))
+                    .let { id -> id.substringAfter(':').ifBlank { id.substringBefore(':') } }
+            }.getOrNull()
+        }
+    }
+    Section(stringResource(R.string.lyrics_folder_title)) {
+        ActionRow(
+            name ?: stringResource(R.string.lyrics_folder_choose),
+            destructive = false,
+            icon = PhosphorIcons.Regular.FolderOpen,
+        ) { runCatching { pick.launch(null) } }
+        if (name != null) {
+            RowDivider()
+            ActionRow(stringResource(R.string.lyrics_folder_forget), destructive = true) {
+                runCatching {
+                    context.contentResolver.releasePersistableUriPermission(
+                        android.net.Uri.parse(folder),
+                        android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                    )
+                }
+                store.setLyricsFolder("")
+            }
+        }
+        RowDivider()
+        Text(
+            stringResource(R.string.lyrics_folder_note),
+            style = MaterialTheme.typography.bodySmall,
+            color = InkDim,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+        )
+    }
+}
+
 @Composable
 private fun YouTubeQualitySection() {
     val context = LocalContext.current
@@ -1935,7 +2159,11 @@ private fun Licences() {
  * almost always how much room this is taking.
  */
 @Composable
-private fun DownloadsSection(backdrop: Backdrop) {
+private fun DownloadsSection(
+    backdrop: Backdrop,
+    /** Spotify the source: its bitrate and its Liked Songs are offered too. */
+    spotify: Boolean = true,
+) {
     val context = LocalContext.current
     val app = remember(context) {
         context.applicationContext as dev.lelonio.square.SquareApplication
@@ -1978,18 +2206,21 @@ private fun DownloadsSection(backdrop: Backdrop) {
         RowDivider()
         InfoRow(stringResource(R.string.downloaded_tracks), files.size.toString())
 
-        RowDivider()
-        Text(
-            stringResource(R.string.download_quality),
-            style = MaterialTheme.typography.labelLarge,
-            color = InkDim,
-            modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 14.dp),
-        )
-        dev.lelonio.square.data.DownloadQuality.entries.forEach { entry ->
-            ChoiceRow(
-                label = stringResource(entry.label),
-                selected = entry == quality,
-            ) { settings.setQuality(entry) }
+        // Spotify's bitrates; YouTube Music downloads what it serves.
+        if (spotify) {
+            RowDivider()
+            Text(
+                stringResource(R.string.download_quality),
+                style = MaterialTheme.typography.labelLarge,
+                color = InkDim,
+                modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 14.dp),
+            )
+            dev.lelonio.square.data.DownloadQuality.entries.forEach { entry ->
+                ChoiceRow(
+                    label = stringResource(entry.label),
+                    selected = entry == quality,
+                ) { settings.setQuality(entry) }
+            }
         }
 
         RowDivider()
@@ -2001,8 +2232,9 @@ private fun DownloadsSection(backdrop: Backdrop) {
             onChange = settings::setWifiOnly,
         )
 
-        RowDivider()
-        DownloadSwitch(
+        // Spotify's Liked Songs, which the switch keeps downloaded.
+        if (spotify) RowDivider()
+        if (spotify) DownloadSwitch(
             label = stringResource(R.string.download_liked_songs),
             icon = PhosphorIcons.Regular.Heart,
             checked = likedSongs,
@@ -2486,11 +2718,14 @@ private val LICENCES = listOf(
     "yt-dlp ejs" to "Unlicense",
     "meriyah" to "ISC",
     "astring" to "MIT",
+    // Soloist's runtime: Debian's glibc 2.41-12+deb13u5, patched as
+    // soloist/README.md in the source repository describes.
+    "GNU C Library (modified, for Soloist)" to "LGPL-2.1-or-later",
+    "libgcc_s, libatomic (for Soloist)" to "GPL-3.0 with GCC Runtime Library Exception",
 )
 
-private const val GITHUB_USER = "Lelonio"
-private const val GITHUB_URL = "https://github.com/Lelonio"
-private const val KOFI_URL = "https://ko-fi.com/lelonio"
-private const val DISCUSSIONS_URL = "https://github.com/Lelonio/Square/discussions"
-private const val TELEGRAM_COMMUNITY_URL = "https://t.me/+SAOhZ4HTFpMwNDJk"
-private const val NEW_ISSUE_URL = "https://github.com/Lelonio/Square/issues/new/choose"
+private const val GITHUB_USER = "iyuji9041-ops"
+private const val GITHUB_URL = "https://github.com/iyuji9041-ops"
+private const val REPO_URL = "https://github.com/iyuji9041-ops/Zaswix-beats"
+private const val DISCUSSIONS_URL = "$REPO_URL/discussions"
+private const val NEW_ISSUE_URL = "$REPO_URL/issues/new/choose"

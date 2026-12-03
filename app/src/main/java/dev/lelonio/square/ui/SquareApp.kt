@@ -69,6 +69,7 @@ import dev.lelonio.square.ui.glass.floatingtabbar.sharedSearchTab
 import dev.lelonio.square.ui.glass.floatingtabbar.FloatingTabBarDefaults
 import dev.lelonio.square.ui.glass.floatingtabbar.rememberFloatingTabBarScrollConnection
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.em
 import dev.lelonio.square.ui.glass.liquidGlass
 import dev.lelonio.square.ui.glass.pressable
 import androidx.compose.ui.platform.LocalConfiguration
@@ -91,6 +92,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
@@ -145,6 +147,7 @@ import com.adamglin.phosphoricons.regular.YoutubeLogo
 import com.adamglin.phosphoricons.regular.Export
 import com.adamglin.phosphoricons.regular.Trash
 import com.adamglin.phosphoricons.regular.User
+import com.adamglin.phosphoricons.regular.VinylRecord
 import dev.lelonio.square.data.RemoteConnect
 import dev.lelonio.square.ui.player.asPlaybackState
 import dev.lelonio.square.ui.player.rememberRemotePositionMs
@@ -357,6 +360,45 @@ private val BarHeight = 61.dp
 private val TAB_ROUTES =
     setOf(Routes.HOME, Routes.NEW, Routes.RADIO, Routes.LIBRARY, Routes.SEARCH)
 
+/** The tabs in the order the bar shows them. */
+private val TAB_ORDER = listOf(Routes.HOME, Routes.NEW, Routes.RADIO, Routes.LIBRARY, Routes.SEARCH)
+
+/**
+ * +1 when moving to a tab to the right of the one left, -1 to the left; null
+ * when either end is not a main tab.
+ */
+private fun tabStep(from: String?, to: String?): Int? {
+    val a = TAB_ORDER.indexOf(from)
+    val b = TAB_ORDER.indexOf(to)
+    if (a < 0 || b < 0 || a == b) return null
+    return if (b > a) 1 else -1
+}
+
+/*
+ * A tab change has to survive being interrupted, because the bar invites it:
+ * drag the indicator back and forth and every release is another change (#171).
+ * The first version slid, faded and scaled both pages on a spring that took
+ * half a second to settle, so a quick run of changes stacked three or four
+ * half-faded pages over each other, every one of them scaling — and a scaled
+ * page re-records all the glass on it each frame.
+ *
+ * So the page left goes almost at once and goes nowhere, and only the page
+ * arriving moves: in from the side its tab is on, a short way, starting as the
+ * old one is nearly gone. However fast the changes come, no more than two
+ * pages are ever on screen, and only one of them for more than a tenth of a
+ * second. Nothing scales.
+ */
+private const val TAB_EXIT_MS = 100
+
+private fun tabEnter(step: Int): androidx.compose.animation.EnterTransition =
+    androidx.compose.animation.slideInHorizontally(
+        tween(260, easing = androidx.compose.animation.core.EaseOutCubic),
+    ) { it * step / 16 } +
+        androidx.compose.animation.fadeIn(tween(180, delayMillis = TAB_EXIT_MS / 2))
+
+private fun tabExit(): androidx.compose.animation.ExitTransition =
+    androidx.compose.animation.fadeOut(tween(TAB_EXIT_MS))
+
 /** How many stations the radio tab offers. Enough to scroll, few enough to read. */
 private const val RADIO_SEEDS = 36
 
@@ -519,12 +561,21 @@ fun SquareApp(
     // letting go, and the slider draws its own value meanwhile.
     val effectsScope = rememberCoroutineScope()
     var effectsJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // What was last asked for and not yet sent. Speed and pitch travel as a
+    // pair, so the one not being moved is taken from here first: taken from
+    // the player, a pitch moved within the wait undid the speed still waiting.
+    var pendingParameters by remember { mutableStateOf<PlaybackParameters?>(null) }
     val setPlaybackParameters: (PlaybackParameters) -> Unit = { params ->
+        pendingParameters = params
         effectsJob?.cancel()
         effectsJob = effectsScope.launch {
             kotlinx.coroutines.delay(120)
             player?.playbackParameters = params
+            pendingParameters = null
         }
+    }
+    val currentParameters: () -> PlaybackParameters = {
+        pendingParameters ?: player?.playbackParameters ?: PlaybackParameters.DEFAULT
     }
     // What was last taken out of the queue, each with the place it had, kept
     // for a few seconds so it can be put back where it was.
@@ -653,6 +704,15 @@ fun SquareApp(
         }
     }
 
+    // Playing on another device, the phone's own timeline holds nothing: the
+    // next song is in that device's queue, without its record's name, which is
+    // asked for as the player asks for it. On its own key, since that queue
+    // can arrive after the song does.
+    val remoteNext = remote?.next?.firstOrNull()
+    LaunchedEffect(remoteNext?.uri) {
+        remoteNext?.let { viewModel.prefetchRemoteArt(it.uri, it.title, it.artist) }
+    }
+
     // Everything the account has actually touched, one station per artist.
     //
     // It used to be the two lists of top tracks and nothing else, and those are
@@ -699,6 +759,8 @@ fun SquareApp(
     val savedShows by viewModel.savedShows.collectAsStateWithLifecycle()
     val podcastShelves by viewModel.podcastShelves.collectAsStateWithLifecycle()
     val podcastsLoading by viewModel.podcastsLoading.collectAsStateWithLifecycle()
+    val wrappedShelves by viewModel.wrappedShelves.collectAsStateWithLifecycle()
+    val wrappedLoading by viewModel.wrappedLoading.collectAsStateWithLifecycle()
     val newEpisodes by viewModel.newEpisodes.collectAsStateWithLifecycle()
     val videoFileId by viewModel.videoFileId.collectAsStateWithLifecycle()
     val spotifyVideoOn by dev.lelonio.square.backend.spotify.SpotifyVideoMode.enabled
@@ -792,11 +854,11 @@ fun SquareApp(
     // Once, on the first composition that has a usable Web API session. The
     // ViewModel keeps what it fetched, so navigating away and back does not
     // spend the quota again.
+    // The gateway answers them without one; the Web API, once connected, is
+    // asked for what the gateway will not give.
     LaunchedEffect(webApi.connected) {
-        if (webApi.connected) {
-            viewModel.loadFeed()
-            viewModel.loadProfile()
-        }
+        viewModel.loadFeed()
+        viewModel.loadProfile()
     }
     // Two layers, and the split is not optional.
     //
@@ -815,6 +877,18 @@ fun SquareApp(
     // The foot of the Canvas as it plays, which the player's field is made of
     // while there is one; see AmbientArtworkBackground.
     var clipColumns by remember { mutableStateOf<List<Color>>(emptyList()) }
+
+    // The account's Jam, read while the app is open with Soloist playing: the
+    // mini player and the player say when one is on, joined from any phone.
+    val jamContext = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (dev.lelonio.square.playback.soloist.SoloistEngine.isEnabled(jamContext)) {
+                dev.lelonio.square.data.Jam.refresh()
+            }
+            kotlinx.coroutines.delay(if (dev.lelonio.square.data.Jam.session.value != null) 5_000 else 20_000)
+        }
+    }
 
     // What the player's field is made of, worked out once.
     val ambientArt = nowPlayingArt?.heroUrl
@@ -881,6 +955,9 @@ fun SquareApp(
     // so opening one over the player blurred the home page behind it instead of
     // the player it was opened from.
     val overlayBackdrop = rememberLayerBackdrop()
+    // Where the modal sheets are drawn, over that layer; see GlassSheetHost.
+    val sheetHost = remember { dev.lelonio.square.ui.components.GlassSheetHost() }
+    sheetHost.backdrop = overlayBackdrop
 
     // Where the player was left, read before anything is drawn.
     //
@@ -905,6 +982,13 @@ fun SquareApp(
     val youtubeAccountName by remember(context) {
         (context.applicationContext as dev.lelonio.square.SquareApplication).youtubeAccount.accountName
     }.collectAsStateWithLifecycle()
+    // A YouTube Music sign-in Google stopped accepting. Pages carry on
+    // anonymously, so without this the only sign was a home page that was no
+    // longer the account's.
+    val youtubeExpired by remember(context) {
+        (context.applicationContext as dev.lelonio.square.SquareApplication).youtubeAccount.expired
+    }.collectAsStateWithLifecycle()
+    var youtubeExpiryDismissed by remember { mutableStateOf(false) }
     // What is kept on the phone. Read here rather than inside the pages that
     // draw it, because the same answer is wanted by the playlist button, the
     // track rows and the track menu, and one collection is one recomposition.
@@ -1387,13 +1471,37 @@ fun SquareApp(
             { scrollActivity.scrolling || navFreeze.frozen() }
         }
 
+        // Who is listening, for the headings of the main tabs; see TabHeader.
+        // The settings are reached through the navigation below, wired once
+        // it exists.
+        val openSettings = remember { mutableStateOf<() -> Unit>({}) }
+        val serviceLabel = stringResource(
+            when (backend) {
+                dev.lelonio.square.backend.BackendId.SPOTIFY -> R.string.backend_spotify
+                dev.lelonio.square.backend.BackendId.YOUTUBE_MUSIC -> R.string.backend_youtube
+            },
+        )
+        val ready = state as? MainViewModel.UiState.Ready
+        val tabAccount = remember(serviceLabel, ready?.displayName, ready?.avatarUrl) {
+            dev.lelonio.square.ui.components.TabAccount(
+                service = serviceLabel,
+                name = ready?.displayName.orEmpty(),
+                avatarUrl = ready?.avatarUrl,
+                onOpenSettings = { openSettings.value() },
+            )
+        }
+
         CompositionLocalProvider(
             LocalContentColor provides Ink,
+            dev.lelonio.square.ui.components.LocalTabAccount provides tabAccount,
             dev.lelonio.square.ui.glass.LocalGlassEffectConfig provides glassConfig,
             dev.lelonio.square.ui.glass.LocalGlassFrozen provides pageMoving,
+            dev.lelonio.square.ui.components.LocalGlassSheetHost provides sheetHost,
         ) {
             Box(Modifier.fillMaxSize()) {
                 val navController = rememberNavController()
+                // The settings, for the headings of the main tabs; see tabAccount.
+                androidx.compose.runtime.SideEffect { openSettings.value = { navController.navigate(Routes.SETTINGS) } }
                 val openList: (CatalogPlaylist) -> Unit = { playlist ->
                     if (playlist.uri == dev.lelonio.square.data.Catalog.DJ_URI) startDj()
                     else navController.openPlaylist(viewModel, playlist)
@@ -1557,7 +1665,7 @@ fun SquareApp(
                 // backdrop has nothing to refract — it came out flat.
                 var updateOpen by remember { mutableStateOf(false) }
                 val sheetsOpen = trackMenu != null || addToPlaylist.open || playlistMenu != null ||
-                    sharedTrack != null || friendsOpen || updateOpen
+                    sharedTrack != null || friendsOpen || updateOpen || sheetHost.open
                 // Kept on a little past the close, or the layer would stop
                 // being recorded while the sheet is still fading out over it
                 // and the panel would go black on the way down.
@@ -1640,19 +1748,37 @@ fun SquareApp(
                         // arrived over the old. Changing tab is not a push —
                         // neither place is on top of the other — so those
                         // crossfade, which is what the reference does too.
+                        //
+                        // A tab change moves the way the bar does: the new tab
+                        // comes in from the side its tab is on, a little way
+                        // and growing into place, while the old one goes the
+                        // other way. Going back to Home is a pop underneath,
+                        // and moves the same as any other tab change.
                         enterTransition = {
-                            if (targetState.destination.route in TAB_ROUTES ||
-                                targetState.destination.route == Routes.SEARCH
-                            ) {
+                            val step = tabStep(initialState.destination.route, targetState.destination.route)
+                            if (step != null) {
+                                tabEnter(step)
+                            } else if (targetState.destination.route in TAB_ROUTES) {
                                 fadeIn(tween(180))
                             } else {
                                 slideInHorizontally(tween(280)) { it / 5 } + fadeIn(tween(220))
                             }
                         },
-                        exitTransition = { fadeOut(tween(180)) },
-                        popEnterTransition = { fadeIn(tween(200)) },
+                        exitTransition = {
+                            val step = tabStep(initialState.destination.route, targetState.destination.route)
+                            if (step != null) tabExit() else fadeOut(tween(180))
+                        },
+                        popEnterTransition = {
+                            val step = tabStep(initialState.destination.route, targetState.destination.route)
+                            if (step != null) tabEnter(step) else fadeIn(tween(200))
+                        },
                         popExitTransition = {
-                            slideOutHorizontally(tween(260)) { it / 5 } + fadeOut(tween(200))
+                            val step = tabStep(initialState.destination.route, targetState.destination.route)
+                            if (step != null) {
+                                tabExit()
+                            } else {
+                                slideOutHorizontally(tween(260)) { it / 5 } + fadeOut(tween(200))
+                            }
                         },
                     ) {
                         composable(Routes.HOME) {
@@ -1692,6 +1818,9 @@ fun SquareApp(
                                 podcastShelves = podcastShelves,
                                 podcastsLoading = podcastsLoading,
                                 onWantPodcasts = viewModel::loadPodcastShelves,
+                                wrappedShelves = wrappedShelves,
+                                wrappedLoading = wrappedLoading,
+                                onWantWrapped = viewModel::loadWrappedShelves,
                                 onPlayEpisode = { entry, label ->
                                     onPlay(
                                         listOf(
@@ -1707,7 +1836,32 @@ fun SquareApp(
                                     )
                                 },
                                 onPlayTrending = { tracks, index ->
-                                    onPlay(tracks, index, null, false, trendingLabel, 0L)
+                                    val seed = tracks.getOrNull(index)
+                                    val youtube = seed != null && (
+                                        seed.uri.startsWith(dev.lelonio.square.backend.youtube.YouTubeBackend.TRACK_PREFIX) ||
+                                            seed.uri.startsWith(dev.lelonio.square.backend.youtube.YouTubeBackend.VIDEO_PREFIX)
+                                        )
+                                    if (seed == null || !youtube) {
+                                        onPlay(tracks, index, null, false, trendingLabel, 0L)
+                                    } else {
+                                        // A song picked from YouTube's shelves plays
+                                        // on into its radio, as YouTube Music does:
+                                        // the shelf in its own order was the same
+                                        // dozen songs every time, and none of them
+                                        // new (#180). The shelf itself when the
+                                        // radio is slow or will not come.
+                                        scope.launch {
+                                            val radio = kotlinx.coroutines.withTimeoutOrNull(3_000L) {
+                                                viewModel.radioFor(seed.uri)
+                                            }.orEmpty()
+                                            if (radio.isEmpty()) {
+                                                onPlay(tracks, index, null, false, trendingLabel, 0L)
+                                                return@launch
+                                            }
+                                            val queue = listOf(seed) + radio.filterNot { it.uri == seed.uri }
+                                            onPlay(queue, 0, viewModel.stationFor(seed.uri), true, radioOf(seed.name), 0L)
+                                        }
+                                    }
                                 },
                                 onPickYouTubeChip = viewModel::selectYouTubeChip,
                                 onLoadMoreYouTube = viewModel::loadMoreYouTubeHome,
@@ -2005,9 +2159,17 @@ fun SquareApp(
                             // While this screen is up, a page opened from it is
                             // opened *over* it; once it is gone, whatever it was
                             // showing is not "the page you were on" any more.
+                            //
+                            // Not when the activity is only being re-created,
+                            // for a new theme or language: the page is coming
+                            // straight back, and closing it emptied the list
+                            // until the app was opened again.
+                            val hostActivity = LocalContext.current.hostActivity()
                             DisposableEffect(Unit) {
                                 viewModel.detailShown()
-                                onDispose { viewModel.detailClosed() }
+                                onDispose {
+                                    if (hostActivity?.isChangingConfigurations != true) viewModel.detailClosed()
+                                }
                             }
 
                             // The system gesture, answered the same way as the
@@ -2166,6 +2328,7 @@ fun SquareApp(
                                     },
                                     storedSort = (trackOrders[page.uri] ?: viewModel.defaultTrackOrder).sort,
                                     onSortChange = { viewModel.setTrackSort(page.uri, it) },
+                                    onToggleMix = viewModel::toggleMix,
                                     storedSortDescending = (trackOrders[page.uri] ?: viewModel.defaultTrackOrder).descending,
                                     onSortDescendingChange = { viewModel.setTrackSortDescending(page.uri, it) },
                                     onOpenItem = { item ->
@@ -2218,6 +2381,18 @@ fun SquareApp(
                     backdrop = pageBackdrop,
                     onReconnect = viewModel::connectWebApi,
                     onDismiss = viewModel::dismissWebApiExpiry,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = statusBar + 8.dp),
+                )
+                SessionExpiredNotice(
+                    visible = youtubeExpired && !youtubeExpiryDismissed && !showYouTubeLogin &&
+                        !(webApi.expired && !webApi.connecting),
+                    backdrop = pageBackdrop,
+                    onReconnect = { showYouTubeLogin = true },
+                    onDismiss = { youtubeExpiryDismissed = true },
+                    title = R.string.youtube_expired_title,
+                    body = R.string.youtube_expired_body,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(top = statusBar + 8.dp),
@@ -2526,10 +2701,17 @@ fun SquareApp(
                                 .coerceAtMost(0.11f),
                         )
                     } else {
-                        Color.Black.copy(
-                            alpha = (glassConfig.puckOpacity.coerceIn(0f, 1f) * 1.3f)
-                                .coerceAtMost(0.5f),
-                        )
+                        // Sunk, and lifted a touch. Black alone is nothing over
+                        // a black page: the lit tab vanished there (#212). A
+                        // faint white laid over the black wash is one colour,
+                        // still darker than the glass over anything with light
+                        // in it, and a grey slot over a page with none.
+                        val slider = glassConfig.puckOpacity.coerceIn(0f, 1f)
+                        val sink = (slider * 1.3f).coerceAtMost(0.5f)
+                        val lift = 0.07f * (slider * 2.5f).coerceAtMost(1f)
+                        val alpha = 1f - (1f - sink) * (1f - lift)
+                        val grey = if (alpha > 0f) lift / alpha else 0f
+                        Color(grey, grey, grey, alpha)
                     }
 
                     // Searching opens the bar and keeps it open.
@@ -2548,6 +2730,11 @@ fun SquareApp(
                         if (searching || !barFolds) tabBarScroll.expand()
                     }
 
+                    // The bar and the mini player are fixed-height glass: at the
+                    // largest system font sizes their labels outgrew them and
+                    // were cut through the middle (#193, #197). Pages scale
+                    // with the setting; the bar stops a little past default.
+                    dev.lelonio.square.ui.theme.CappedFontScale {
                     FloatingTabBar(
                         // The page's own tab. The bar keeps this tab when it
                         // folds and finds it by matching this key.
@@ -2943,7 +3130,9 @@ fun SquareApp(
                                 )
                             },
                             onClick = {
-                                if (searching && searchOpen) {
+                                // Folded, the field has nowhere to be: the tap
+                                // opens the bar into it rather than closing it.
+                                if (searching && searchOpen && !tabBarScroll.isInline) {
                                     // Already typing: this is the way out of it.
                                     // The field goes and the keyboard with it,
                                     // the results stay where they are.
@@ -2953,6 +3142,7 @@ fun SquareApp(
                                 } else {
                                     viewModel.clearPageHistory()
                                     searchOpen = true
+                                    tabBarScroll.expand()
                                     navController.switchTab(Routes.SEARCH)
                                 }
                             },
@@ -2975,10 +3165,12 @@ fun SquareApp(
                                 onClick = {
                                     viewModel.clearPageHistory()
                                     searchOpen = true
+                                    tabBarScroll.expand()
                                     navController.switchTab(Routes.SEARCH)
                                 },
                             )
                         }
+                    }
                     }
                     }
                 }
@@ -3032,6 +3224,23 @@ fun SquareApp(
                                 motion = false,
                                 columns = clipColumns,
                             )
+                            // Darkened on pause with the Canvas or the cover
+                            // above it: the colour that carries the picture on
+                            // down the screen is the picture, and left bright
+                            // under a dimmed one it read as a lit band below a
+                            // dark picture.
+                            val pausedDim by androidx.compose.animation.core.animateFloatAsState(
+                                targetValue = if (!playback.isPlaying) 1f else 0f,
+                                animationSpec = androidx.compose.animation.core.tween(420),
+                                label = "fieldPausedDim",
+                            )
+                            if (pausedDim > 0f) {
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = pausedDim * 0.55f)),
+                                )
+                            }
                           }
                         },
                         expandedContent = {
@@ -3056,8 +3265,8 @@ fun SquareApp(
                                   playerFilm.copy(alpha = 0.5f),
                               dev.lelonio.square.ui.glass.LocalGlassEffectConfig provides
                                   dev.lelonio.square.ui.glass.LocalGlassEffectConfig.current.let {
-                                      if (it.surfaceTintColor.isSpecified) it
-                                      else it.copy(surfaceTintColor = playerFilm)
+                                      if (it.surfaceTintColor.isSpecified) it.copy(darkGlass = true)
+                                      else it.copy(surfaceTintColor = playerFilm, darkGlass = true)
                                   },
                           ) {
                             PlayerScreen(
@@ -3207,17 +3416,21 @@ fun SquareApp(
                                 // has to carry the other through unchanged.
                                 onSpeed = {
                                     setPlaybackParameters(
-                                        PlaybackParameters(it, playback.pitch),
+                                        PlaybackParameters(it, currentParameters().pitch),
                                     )
                                 },
                                 onPitch = {
                                     setPlaybackParameters(
-                                        PlaybackParameters(playback.speed, it),
+                                        PlaybackParameters(currentParameters().speed, it),
                                     )
                                 },
                                 onReverb = AudioEffects::setReverb,
                                 presets = presets,
                                 onApplyPreset = { preset ->
+                                    // Over any slider write still waiting, or
+                                    // that lands after it and undoes it.
+                                    effectsJob?.cancel()
+                                    pendingParameters = null
                                     player?.playbackParameters =
                                         PlaybackParameters(preset.speed, preset.pitch)
                                     AudioEffects.setReverb(preset.reverbAmount)
@@ -3565,31 +3778,29 @@ fun SquareApp(
                     }
                 }
 
-                unkeeping?.let { target ->
-                    dev.lelonio.square.ui.components.ConfirmDialog(
-                        title = stringResource(R.string.remove_download),
-                        message = stringResource(R.string.remove_download_confirm, target.name),
-                        confirmLabel = stringResource(R.string.remove_download_confirm_action),
-                        onConfirm = {
-                            viewModel.toggleDownload(target)
-                            unkeeping = null
-                        },
-                        onDismiss = { unkeeping = null },
-                    )
-                }
+                dev.lelonio.square.ui.components.ConfirmDialog(
+                    target = unkeeping,
+                    title = { stringResource(R.string.remove_download) },
+                    message = { stringResource(R.string.remove_download_confirm, it.name) },
+                    confirmLabel = stringResource(R.string.remove_download_confirm_action),
+                    onConfirm = { target ->
+                        viewModel.toggleDownload(target)
+                        unkeeping = null
+                    },
+                    onDismiss = { unkeeping = null },
+                )
 
-                deleting?.let { target ->
-                    dev.lelonio.square.ui.components.ConfirmDialog(
-                        title = stringResource(R.string.delete_playlist_title),
-                        message = stringResource(R.string.delete_playlist_message, target.name),
-                        confirmLabel = stringResource(R.string.delete),
-                        onConfirm = {
-                            viewModel.deletePlaylist(target.uri)
-                            deleting = null
-                        },
-                        onDismiss = { deleting = null },
-                    )
-                }
+                dev.lelonio.square.ui.components.ConfirmDialog(
+                    target = deleting,
+                    title = { stringResource(R.string.delete_playlist_title) },
+                    message = { stringResource(R.string.delete_playlist_message, it.name) },
+                    confirmLabel = stringResource(R.string.delete),
+                    onConfirm = { target ->
+                        viewModel.deletePlaylist(target.uri)
+                        deleting = null
+                    },
+                    onDismiss = { deleting = null },
+                )
 
                 val editing by viewModel.editingPlaylist.collectAsStateWithLifecycle()
                 editing?.let { edit ->
@@ -3597,6 +3808,9 @@ fun SquareApp(
                         title = stringResource(R.string.edit_playlist),
                         confirmLabel = stringResource(R.string.save),
                         describes = viewModel.describesPlaylists,
+                        // Every source: where it takes no picture, the
+                        // picture is kept on this phone (#157).
+                        pickCover = true,
                         busy = edit.busy,
                         error = edit.error,
                         initial = edit.details,
@@ -3654,7 +3868,13 @@ fun SquareApp(
                 TrackSheet(
                     visible = trackMenu != null,
                     title = menu?.track?.name.orEmpty(),
-                    subtitle = menu?.track?.artist.orEmpty(),
+                    // And when it came out, where the source says (#161).
+                    subtitle = listOf(
+                        menu?.track?.artist.orEmpty(),
+                        dev.lelonio.square.ui.library.releaseDateLabel(
+                            menu?.track?.let { it.releaseDate.ifEmpty { it.year } }.orEmpty(),
+                        ),
+                    ).filter { it.isNotBlank() }.joinToString(" · "),
                     artworkUrl = menu?.track?.artworkUrl,
                     backdrop = overlayBackdrop,
                     onDismiss = { trackMenu = null },
@@ -3691,6 +3911,28 @@ fun SquareApp(
                                     viewModel.openContext(artist.uri, artist.title, artist.artworkUrl)
                                     if (navController.currentDestination?.route != Routes.PLAYLIST) {
                                         navController.navigate(Routes.PLAYLIST) { launchSingleTop = true }
+                                    }
+                                }
+                            }
+                        }
+                        // The record the song is on, as the player's own album
+                        // link finds it: the address the source gave, or a
+                        // lookup for a Spotify song that came without one.
+                        // YouTube has nothing to look up, so its songs offer
+                        // this only with the address in hand.
+                        if (menu.track.albumUri != null || menu.track.uri.startsWith("spotify:track:")) {
+                            TrackSheetAction(stringResource(R.string.go_to_album), PhosphorIcons.Regular.VinylRecord) {
+                                val track = menu.track
+                                trackMenu = null
+                                scope.launch {
+                                    val album = track.albumUri?.let { uri ->
+                                        CatalogPlaylist(uri = uri, name = track.album, artworkUrl = track.artworkUrl)
+                                    } ?: viewModel.albumOf(track.uri)
+                                    if (album != null) {
+                                        if (expand.value > 0f) {
+                                            expand.animateTo(0f, expandSpec)
+                                        }
+                                        navController.openPlaylist(viewModel, album)
                                     }
                                 }
                             }
@@ -3851,6 +4093,9 @@ fun SquareApp(
                     onSelect = viewModel::addToPlaylist,
                     onDismiss = viewModel::closeAddToPlaylist,
                 )
+
+                // The sheets asked for from anywhere in the app.
+                sheetHost.Sheets()
 
                 // The curtain. Over the whole app, under nothing.
                 androidx.compose.animation.AnimatedVisibility(
@@ -4248,14 +4493,35 @@ private fun UpdatePrompt(
     val scope = rememberCoroutineScope()
     val state by updater.state.collectAsStateWithLifecycle()
 
-    LaunchedEffect(Unit) {
-        val now = System.currentTimeMillis()
-        if (now - prefs.lastUpdateCheck() < UPDATE_CHECK_INTERVAL_MS) return@LaunchedEffect
-        // Recorded before the call rather than after it: a phone with no
-        // network would otherwise ask again at every launch, which is the one
-        // shape of this that would be a nuisance.
-        prefs.setLastUpdateCheck(now)
-        runCatching { updater.check() }
+    // The installer's dialog, started from here: a window in front is the one
+    // place Android lets it start from (#229). Collected only while the app is
+    // in front, so a download finished in the background asks on return.
+    val confirm by updater.confirm.collectAsStateWithLifecycle()
+    LaunchedEffect(confirm) {
+        val intent = confirm ?: return@LaunchedEffect
+        updater.confirmShown()
+        runCatching { context.startActivity(intent) }
+            .onFailure {
+                android.util.Log.w("Updater", "installer dialog refused: $it")
+                updater.installAbandoned()
+            }
+    }
+
+    // Each time the app comes to the front, not only when it is launched. A
+    // music app is rarely launched: it stays in the background between
+    // listens, so a check made only at launch could wait days for the next
+    // one and the release went by unannounced.
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            val now = System.currentTimeMillis()
+            if (now - prefs.lastUpdateCheck() < UPDATE_CHECK_INTERVAL_MS) return@repeatOnLifecycle
+            // Recorded before the call rather than after it: a phone with no
+            // network would otherwise ask again at every launch, which is the
+            // one shape of this that would be a nuisance.
+            prefs.setLastUpdateCheck(now)
+            runCatching { updater.check() }
+        }
     }
 
     // Held while the download runs: the state moves on from Available the
@@ -4376,14 +4642,21 @@ private fun BarSearchField(
         }
     }
 
+    // The field inside the searchable bar, at GlassTextField.search's
+    // measures: 12 in from the bar's edge, the magnifier 20 across and 8 from
+    // the words, the words at 16, the clear button 18, fading and growing in.
+    val light = dev.lelonio.square.ui.glass.isLightGlassPage()
+    val iconColor = if (light) Color(0x99000000) else Color(0x99FFFFFF)
+    val textColor = ink.copy(alpha = 0.9f)
+    val textStyle = androidx.compose.ui.text.TextStyle(fontSize = 16.sp, lineHeight = 1.2.em, color = textColor)
     Row(
-        modifier.padding(horizontal = 16.dp),
+        modifier.padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(
-            PhosphorIcons.Bold.MagnifyingGlass,
+            PhosphorIcons.Regular.MagnifyingGlass,
             contentDescription = null,
-            tint = ink.copy(alpha = 0.7f),
+            tint = iconColor,
             modifier = Modifier.size(20.dp),
         )
         BasicTextField(
@@ -4393,18 +4666,17 @@ private fun BarSearchField(
                 if (it.text != query) onQuery(it.text)
             },
             singleLine = true,
-            textStyle = MaterialTheme.typography.bodyLarge.copy(color = ink),
-            cursorBrush = androidx.compose.ui.graphics.SolidColor(ink),
+            textStyle = textStyle,
+            cursorBrush = androidx.compose.ui.graphics.SolidColor(textColor),
             modifier = Modifier
                 .weight(1f)
-                .padding(start = 12.dp)
+                .padding(start = 8.dp)
                 .focusRequester(focus),
             decorationBox = { field ->
                 if (query.isEmpty()) {
                     Text(
                         stringResource(R.string.search_placeholder),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = ink.copy(alpha = 0.5f),
+                        style = textStyle.copy(color = ink.copy(alpha = 0.5f)),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -4412,13 +4684,20 @@ private fun BarSearchField(
                 field()
             },
         )
-        if (query.isNotEmpty()) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = query.isNotEmpty(),
+            enter = androidx.compose.animation.fadeIn(androidx.compose.animation.core.tween(180)) +
+                androidx.compose.animation.scaleIn(androidx.compose.animation.core.tween(180)),
+            exit = androidx.compose.animation.fadeOut(androidx.compose.animation.core.tween(180)) +
+                androidx.compose.animation.scaleOut(androidx.compose.animation.core.tween(180)),
+        ) {
             Icon(
                 PhosphorIcons.Fill.XCircle,
                 contentDescription = stringResource(R.string.clear),
-                tint = Ink.copy(alpha = 0.55f),
+                tint = iconColor,
                 modifier = Modifier
-                    .size(22.dp)
+                    .padding(start = 8.dp)
+                    .size(18.dp)
                     .pressable(onClick = { onQuery("") }, pressedScale = 0.9f),
             )
         }
@@ -4451,3 +4730,10 @@ private const val AUDIBLE_TIMEOUT_MS = 5_000L
 
 /** How long the player's glass takes to become the next song's colour. */
 private const val PLAYER_FILM_FADE_MS = 700
+
+/** The activity behind a context, through whatever wraps it. */
+private tailrec fun android.content.Context.hostActivity(): android.app.Activity? = when (this) {
+    is android.app.Activity -> this
+    is android.content.ContextWrapper -> baseContext.hostActivity()
+    else -> null
+}

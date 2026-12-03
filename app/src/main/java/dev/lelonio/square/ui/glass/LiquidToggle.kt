@@ -10,10 +10,13 @@
 
 package dev.lelonio.square.ui.glass
 
+import dev.lelonio.square.ui.glass.morph.liquidGlassIndicator
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -83,6 +86,9 @@ fun LiquidToggle(
     val dragWidth = with(density) { 20f.dp.toPx() }
     val animationScope = rememberCoroutineScope()
     var didDrag by remember { mutableStateOf(false) }
+    // Whether the finger now down has moved the thumb: a drag is not a tap
+    // as well. Set by the thumb, read by the tap on the whole switch.
+    var movedThisPress by remember { mutableStateOf(false) }
     var fraction by remember { mutableFloatStateOf(if (selected()) 1f else 0f) }
     val dampedDragAnimation = remember(animationScope) {
         DampedDragAnimation(
@@ -98,15 +104,14 @@ fun LiquidToggle(
                     fraction = if (targetValue >= 0.5f) 1f else 0f
                     onSelect(fraction == 1f)
                     didDrag = false
-                } else {
-                    fraction = if (selected()) 0f else 1f
-                    onSelect(fraction == 1f)
                 }
+                // A tap is the whole switch's; see below.
             },
             onDrag = { _, dragAmount ->
                 if (!didDrag) {
                     didDrag = dragAmount.x != 0f
                 }
+                if (dragAmount.x != 0f) movedThisPress = true
                 val delta = dragAmount.x / dragWidth
                 fraction =
                     if (isLtr) (fraction + delta).fastCoerceIn(0f, 1f)
@@ -132,9 +137,23 @@ fun LiquidToggle(
     }
 
     val trackBackdrop = rememberLayerBackdrop()
+    val dispersion = LocalGlassEffectConfig.current.chromaticAberration
 
     Box(
-        modifier,
+        modifier
+            // Upstream's GlassSwitch flips wherever it is tapped, track or
+            // thumb, and only once: the thumb's own gesture leaves taps to this.
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = { movedThisPress = false },
+                    onTap = {
+                        if (!movedThisPress) {
+                            fraction = if (selected()) 0f else 1f
+                            onSelect(fraction == 1f)
+                        }
+                    },
+                )
+            },
         contentAlignment = Alignment.CenterStart
     ) {
         Box(
@@ -176,15 +195,26 @@ fun LiquidToggle(
                     shape = { ContinuousCapsule() },
                     effects = {
                         val progress = dampedDragAnimation.pressProgress
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            // LOCAL CHANGE: liquid_glass_widgets' indicator
+                            // glass, coming in with the press; see
+                            // liquidGlassIndicator.
+                            liquidGlassIndicator(progress)
+                        } else {
                         blur(8f.dp.toPx() * (1f - progress))
                         lens(
                             5f.dp.toPx() * progress,
                             10f.dp.toPx() * progress,
-                            chromaticAberration = true
+                            // LOCAL CHANGE: follows the colour-splitting
+                            // switch, as every other pane does (#147).
+                            chromaticAberration = dispersion
                         )
+                        }
                     },
                     highlight = {
                         val progress = dampedDragAnimation.pressProgress
+                        // Upstream's glass lights its own edge.
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) return@drawBackdrop null
                         Highlight.Ambient.copy(
                             width = Highlight.Ambient.width / 1.5f,
                             blurRadius = Highlight.Ambient.blurRadius / 1.5f,
@@ -199,6 +229,7 @@ fun LiquidToggle(
                     },
                     innerShadow = {
                         val progress = dampedDragAnimation.pressProgress
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) return@drawBackdrop null
                         InnerShadow(
                             radius = 4f.dp * progress,
                             alpha = progress
@@ -213,7 +244,14 @@ fun LiquidToggle(
                     },
                     onDrawSurface = {
                         val progress = dampedDragAnimation.pressProgress
-                        drawRect(Color.White.copy(alpha = 1f - progress))
+                        // Upstream's resting thumb fades over the first 0.15
+                        // of the press, as its glass comes in.
+                        val resting = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            dev.lelonio.square.ui.glass.morph.indicatorRestingAlpha(progress)
+                        } else {
+                            1f - progress
+                        }
+                        drawRect(Color.White.copy(alpha = resting))
                     }
                 )
                 .size(40f.dp, 24f.dp)

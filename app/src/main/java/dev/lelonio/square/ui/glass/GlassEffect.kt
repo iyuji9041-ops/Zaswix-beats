@@ -5,6 +5,8 @@
 
 package dev.lelonio.square.ui.glass
 
+import dev.lelonio.square.ui.glass.morph.liquidGlassMaterial
+import dev.lelonio.square.ui.glass.morph.LiquidGlassRenderer
 import android.app.ActivityManager
 import android.os.Build
 import androidx.compose.foundation.shape.CornerBasedShape
@@ -56,6 +58,28 @@ data class GlassEffectConfig(
     val lensHeight: Float = 0.4f,
     /** 0..1, mapped to 0..[LENS_MAX_DP] dp of lens refraction amount. 0.6 = 60%. */
     val lensAmount: Float = 0.6f,
+    /**
+     * The glass is liquid_glass_widgets' iOS 27 material, `ios27Light` or
+     * `ios27Dark` with the page, rather than the sliders below.
+     */
+    val ios27: Boolean = true,
+    /**
+     * iOS 27's frost, its heavy cloud. Off, a plain blur stands in for it:
+     * the frost costs about as much again as the rest of the glass.
+     */
+    val frost: Boolean = true,
+    /**
+     * The dark glass whatever the page: the player's, which sits on every
+     * colour a record can have, and dark reads over all of them.
+     */
+    val darkGlass: Boolean = false,
+    /**
+     * A sheet's material: the frost all cloud, without the copy of the page
+     * showing through it, under a denser tint, as a sheet's thick material is
+     * natively. Over a whole page the copy let its covers and titles be read
+     * through the sheet.
+     */
+    val sheet: Boolean = false,
     val chromaticAberration: Boolean = false,
     val depthEffect: Boolean = false,
     /**
@@ -195,6 +219,9 @@ enum class GlassComponent {
  */
 internal const val LENS_MAX_DP = 48f
 
+/** How far the bend may go for each unit of depth; see the lens in liquidGlass. */
+private const val MAX_BEND_PER_DEPTH = 2.5f
+
 /**
  * How much of a pane's shorter side the lens may approach, per edge.
  *
@@ -256,7 +283,7 @@ fun isGlassSupported(sdkInt: Int = Build.VERSION.SDK_INT): Boolean = sdkInt >= B
  * Devices Android flags as low-RAM ([ActivityManager.isLowRamDevice]) can't push the
  * RenderEffect/RuntimeShader chain (blur + lens + vibrancy, several offscreen layers
  * per glass surface) without dropped frames, so glass is skipped there in favor of the
- * flat fallback color every glass call site already has for [isGlassSupported] == false.
+ * translucent film and rim [liquidGlass] draws where the blur is not available.
  */
 @Composable
 fun isLowRamDevice(): Boolean {
@@ -443,11 +470,27 @@ fun Modifier.liquidGlass(
     // glass IS, which is the part that now has one answer.
     layerBlock: (GraphicsLayerScope.() -> Unit)? = null,
     onDrawTint: (DrawScope.() -> Unit)? = null,
+    /**
+     * Where a finger is on this surface and how far it is pressed, for
+     * upstream's touch glint: the rim nearest the finger lights up. Read
+     * while the frame is drawn; null for a surface nobody presses.
+     */
+    touch: (() -> GlassTouch?)? = null,
+    /**
+     * A blend group's shapes in place of this surface's own outline: see
+     * GlassBlendGroup. Read while the frame is drawn. Only where upstream's
+     * material runs; elsewhere the members draw their own glass.
+     */
+    group: (() -> GlassGroupFrame)? = null,
 ): Modifier {
-    if (!isGlassAllowed()) return this
-    val backdrop = ownBackdrop ?: LocalAppBackdrop.current
     val density = LocalDensity.current
-    val resolutionScale = backdropScale.coerceIn(0.05f, 1f)
+    // Upstream's material draws its edge, its lighting and its anti-aliasing
+    // in the shader, at the layer's own resolution: recorded at a fraction
+    // and stretched back up, the rim came out soft and doubled. It is drawn
+    // at full resolution, as upstream draws it.
+    val upstreamCapable = LiquidGlassRenderer.enabled &&
+        config.style != GlassStyle.BLUR && applyEdgeEffects
+    val resolutionScale = if (upstreamCapable) 1f else backdropScale.coerceIn(0.05f, 1f)
     // A surface that names its own condition (the tab bar, mid-fold) still
     // obeys the app-wide one: either reason to hold the last capture is enough.
     val appFrozen = LocalGlassFrozen.current
@@ -510,7 +553,13 @@ fun Modifier.liquidGlass(
     // real blur, need something cheap that still respects the user's tint
     // and opacity settings" — so route the unsupported case here too instead
     // of a separate hardcoded fallback.
-    if (shouldUseTranslucentGlassFallback(config.style, isRenderEffectSupported())) {
+    // Also taken where glass is not allowed at all, on a phone Android calls
+    // low on memory. That case used to return the modifier untouched, which
+    // is no film and no rim: the tab bar and the mini player were text
+    // floating over the page.
+    if (shouldUseTranslucentGlassFallback(config.style, isRenderEffectSupported()) ||
+        !isGlassAllowed()
+    ) {
         // The film and the rim, which is what a pane of this app's glass looks
         // like once you take the refraction away. Without the rim a flat surface
         // beside a real one reads as a hole rather than as the same material:
@@ -543,6 +592,7 @@ fun Modifier.liquidGlass(
             )
             .border(EdgeHighlightWidth, flatRimColor.copy(alpha = flatRim), shape)
     }
+    val backdrop = ownBackdrop ?: LocalAppBackdrop.current
 
     // ponytail: frozen mid-sweep. The drift described at [HighlightAngleMin] was a
     // rememberInfiniteTransition, and because glass surfaces (the nav bar above all)
@@ -583,22 +633,93 @@ fun Modifier.liquidGlass(
     // expensive link in the effect chain.
     val plainBlur = config.style == GlassStyle.BLUR
 
+    // liquid_glass_widgets' material, where the phone can run it: its
+    // refraction, tint, saturation and lit edge, in its own shader, from the
+    // listener's settings (see toLiquidGlassSettings). The film the bar has
+    // always worn is its glass colour, so a pane still follows what is behind
+    // it. Below Android 13 the chain below is the app's own, as before.
+    val upstream = upstreamCapable
+    val lightPage = !config.darkGlass && isLightGlassPage()
+    val upstreamSettings = if (config.ios27) {
+        ios27Settings(lightPage, config)
+    } else {
+        config.toLiquidGlassSettings().copy(
+            blur = blurRadiusDp,
+            glassColor = surfaceTintColor.copy(alpha = config.surfaceOpacity.coerceIn(0f, 1f)),
+        )
+    }
+    // Upstream's blur is a sigma in logical pixels; Android's takes a radius.
+    // Under a frost a blur the shader can draw itself has no pass of its own.
+    val upstreamBlurPx = if (
+        upstreamSettings.effectiveFrost > 0f &&
+        upstreamSettings.effectiveBlur * density.density <=
+        dev.lelonio.square.ui.glass.morph.LiquidGlassSettings.FROST_GHOST_MAX_SIGMA
+    ) {
+        0f
+    } else {
+        dev.lelonio.square.ui.glass.morph.blurRadiusForSigma(
+            with(density) { upstreamSettings.effectiveBlur.dp.toPx() },
+        ) * resolutionScale
+    }
+
+    // Where the library's shader cannot run (a GPU driver that refuses to
+    // compile it, or below Android 13) the chain below is the app's own, and
+    // the iOS 27 switch changed nothing on it. There the material is
+    // approximated with what the chain has: the frost's blur, or the blur that
+    // stands in for it, the preset's saturation and its tint in place of the
+    // app's film.
+    val approx27 = !upstream && config.ios27 && !plainBlur
+    val chainSaturation = if (approx27) upstreamSettings.effectiveSaturation else saturation
+    val chainBlurPx = if (approx27) {
+        dev.lelonio.square.ui.glass.morph.blurRadiusForSigma(
+            with(density) { maxOf(upstreamSettings.effectiveFrost, upstreamSettings.effectiveBlur).dp.toPx() },
+        ) * resolutionScale
+    } else {
+        blurPx
+    }
+    val chainTint = if (approx27) upstreamSettings.glassColor else surfaceTintColor.copy(alpha = config.surfaceOpacity)
+
     val effectsBlock: BackdropEffectScope.() -> Unit = remember(
-        saturation,
-        blurPx,
+        chainSaturation,
+        chainBlurPx,
         applyEdgeEffects,
         plainBlur,
         lensHeightPx,
         lensAmountPx,
         config.depthEffect,
         config.chromaticAberration,
+        upstream,
+        upstreamSettings,
+        upstreamBlurPx,
+        touch,
+        group,
+        lightPage,
     ) {
-        {
-            if (saturation != 1f) {
-                colorControls(saturation = saturation)
+        if (upstream) {
+            {
+                if (upstreamBlurPx > 0f) blur(upstreamBlurPx)
+                if (group != null) {
+                    val frame = group()
+                    liquidGlassMaterial(
+                        upstreamSettings,
+                        frame.touch?.position,
+                        frame.touch?.intensity ?: 0f,
+                        groupShapes = frame.shapes,
+                        blendPx = frame.blendPx,
+                        groupShadow = lightPage,
+                    )
+                } else {
+                    val pressed = touch?.invoke()
+                    liquidGlassMaterial(upstreamSettings, pressed?.position, pressed?.intensity ?: 0f)
+                }
             }
-            if (blurPx > 0f) {
-                blur(blurPx)
+        } else {
+        {
+            if (chainSaturation != 1f) {
+                colorControls(saturation = chainSaturation)
+            }
+            if (chainBlurPx > 0f) {
+                blur(chainBlurPx)
             }
             if (!plainBlur &&
                 applyEdgeEffects &&
@@ -623,13 +744,23 @@ fun Modifier.liquidGlass(
                 // the limit the slider stops doing anything on short surfaces,
                 // and goes on working on every tall one.
                 val reach = minOf(size.width, size.height) * LENS_MAX_SHARE
+                val depth = lensHeightPx.coerceAtMost(reach)
                 lens(
-                    refractionHeight = lensHeightPx.coerceAtMost(reach),
-                    refractionAmount = lensAmountPx.coerceAtMost(reach),
+                    refractionHeight = depth,
+                    // And no further than the band it bends in can carry. A
+                    // bend many times the depth reads its light from well past
+                    // the recorded layer, where there is only the layer's edge
+                    // repeated: white streaks across the bar, and the page
+                    // smeared through it while scrolling (#133). The defaults
+                    // sit at one and a half; this only stops the extremes.
+                    refractionAmount = lensAmountPx
+                        .coerceAtMost(reach)
+                        .coerceAtMost(depth * MAX_BEND_PER_DEPTH),
                     depthEffect = config.depthEffect,
                     chromaticAberration = config.chromaticAberration,
                 )
             }
+        }
         }
     }
 
@@ -645,8 +776,9 @@ fun Modifier.liquidGlass(
     // per-component tuning and the preference still mean something.
     val rimAlpha = (highlightAlpha * (config.highlightOpacity / EdgeHighlightAlpha)).coerceIn(0f, 1f)
 
-    val highlightBlock: (() -> Highlight?)? = remember(applyEdgeEffects, plainBlur, rimColor, rimAlpha, animatedHighlightAngle) {
-        if (applyEdgeEffects && !plainBlur) {
+    val highlightBlock: (() -> Highlight?)? = remember(applyEdgeEffects, plainBlur, rimColor, rimAlpha, animatedHighlightAngle, upstream) {
+        // Upstream's shader lights its own edge.
+        if (applyEdgeEffects && !plainBlur && !upstream) {
             {
                 Highlight(
                     width = EdgeHighlightWidth,
@@ -661,17 +793,51 @@ fun Modifier.liquidGlass(
         }
     }
 
-    val shadowBlock: (() -> Shadow?)? = remember(applyEdgeEffects) {
-        if (applyEdgeEffects) ({ Shadow.Default }) else null
+    val shadowBlock: (() -> Shadow?)? = remember(applyEdgeEffects, upstream, lightPage, group, config.ios27, upstreamSettings) {
+        when {
+            !applyEdgeEffects -> null
+            // A group's shader draws the shadow round its own shapes.
+            upstream && group != null -> null
+            // The material's own shadow (upstream's effectiveShadow, its
+            // first layer): ios27Light's long faint one, none on ios27Dark.
+            upstream && config.ios27 -> if (lightPage) {
+                upstreamSettings.effectiveShadow.firstOrNull()?.let { layer ->
+                    {
+                        Shadow(
+                            radius = layer.blurRadius.dp,
+                            offset = androidx.compose.ui.unit.DpOffset(layer.offsetX.dp, layer.offsetY.dp),
+                            color = Color.Black.copy(alpha = layer.alpha),
+                        )
+                    }
+                }
+            } else {
+                null
+            }
+            // Upstream's GlassShadow.elevation, on light pages only, as
+            // upstream draws it: 0x0F black, an 8 px blur, 2 px down.
+            upstream -> if (lightPage) {
+                {
+                    Shadow(
+                        radius = 8.dp,
+                        offset = androidx.compose.ui.unit.DpOffset(0.dp, 2.dp),
+                        color = Color.Black.copy(alpha = 15f / 255f),
+                    )
+                }
+            } else {
+                null
+            }
+            else -> ({ Shadow.Default })
+        }
     }
 
     // RenderEffect is guaranteed supported past this point — the unsupported
     // case already returned the translucent-tint fallback above.
-    val surfaceBlock: DrawScope.() -> Unit = remember(surfaceTintColor, config.surfaceOpacity, onDrawTint) {
+    val surfaceBlock: DrawScope.() -> Unit = remember(chainTint, onDrawTint, upstream) {
         {
-            if (config.surfaceOpacity > 0f) {
+            // Upstream's shader tints the glass itself.
+            if (chainTint.alpha > 0f && !upstream) {
                 drawRect(
-                    color = surfaceTintColor.copy(alpha = config.surfaceOpacity),
+                    color = chainTint,
                     size = size,
                 )
             }
@@ -737,3 +903,104 @@ private fun tintedRim(base: Color, config: GlassEffectConfig): Color {
 /** How coloured the film and the rim go at full strength. */
 private const val TINT_SATURATION = 0.55f
 private const val TINT_RIM_SATURATION = 0.85f
+
+/**
+ * The listener's glass, as liquid_glass_widgets' material takes it.
+ *
+ * Through upstream's own translation of designer parameters
+ * (`LiquidGlassSettings.figma`): the bend, as a percentage, sets the
+ * refractive index at `1 + bend × 0.2`; the edge depth is the bevel's
+ * thickness; colour splitting is a dispersion; the frost is the blur's sigma;
+ * the rim light is the light's intensity. Saturation is this app's vibrancy,
+ * the film is the one the bar wears, and the depth switch is upstream's edge
+ * absorption at the strength of its iOS 27 material. The optics — how these
+ * bend, tint and light the glass — are upstream's, in its shader.
+ *
+ * [blurScale] thickens the frost for the surfaces that need more than a pill,
+ * and [minBlur] is the least they may have, in logical pixels.
+ */
+@Composable
+fun GlassEffectConfig.toLiquidGlassSettings(
+    blurScale: Float = 1f,
+    minBlur: Float = 0f,
+): dev.lelonio.square.ui.glass.morph.LiquidGlassSettings {
+    val light = dev.lelonio.square.ui.theme.LocalLightTheme.current
+    val film = tinted(
+        when {
+            surfaceTintColor.isSpecified -> surfaceTintColor
+            light -> Color(0xFFFAFAFA)
+            else -> Color(0xFF23232A)
+        },
+        this,
+    ).copy(alpha = surfaceOpacity.coerceIn(0f, 1f))
+    val liquid = style != GlassStyle.BLUR
+    return dev.lelonio.square.ui.glass.morph.LiquidGlassSettings(
+        refractiveIndex = if (liquid) 1f + lensAmount.coerceIn(0f, 1f) * 0.2f else 1f,
+        thickness = if (liquid) (lensHeight * LENS_MAX_DP).coerceAtLeast(1f) else 1f,
+        chromaticAberration = if (liquid && chromaticAberration) 4f * DISPERSION_SHARE else 0f,
+        lightIntensity = if (liquid) highlightOpacity.coerceIn(0f, 1f) else 0f,
+        blur = (blurRadius * blurScale).coerceAtLeast(minBlur),
+        ambientStrength = 0.1f,
+        saturation = glassSaturation(vibrancy),
+        glassColor = film,
+        edgeAbsorption = if (depthEffect) 0.035f else 0f,
+    )
+}
+
+/** The dispersion colour splitting stands for, as a share of upstream's 0–100 %. */
+private const val DISPERSION_SHARE = 0.10f
+
+/** A finger on a glass surface: where, in its own pixels, and how far pressed (0..1). */
+@androidx.compose.runtime.Immutable
+data class GlassTouch(val position: androidx.compose.ui.geometry.Offset, val intensity: Float)
+
+/**
+ * liquid_glass_widgets' iOS 27 material for the page, `ios27Light` or
+ * `ios27Dark`, with the listener's sliders laid over it: each moves its term
+ * of the material by how far it sits from its own default, so at the
+ * defaults this is the preset exactly. Without the frost, a blur of a
+ * quarter of its sigma stands in for it.
+ */
+fun ios27Settings(light: Boolean, config: GlassEffectConfig): dev.lelonio.square.ui.glass.morph.LiquidGlassSettings {
+    val base = if (light) {
+        dev.lelonio.square.ui.glass.morph.LiquidGlassSettings.Ios27Light
+    } else {
+        dev.lelonio.square.ui.glass.morph.LiquidGlassSettings.Ios27Dark
+    }
+    val d = GlassEffectConfig()
+    fun ratio(value: Float, default: Float) = if (default > 0f) (value / default).coerceAtLeast(0f) else 1f
+    val frost = base.frost * ratio(config.blurRadius, d.blurRadius)
+    val film = base.glassColor.alpha * ratio(config.surfaceOpacity, d.surfaceOpacity)
+    val tuned = base.copy(
+        saturation = 1f + (base.saturation - 1f) * ratio(config.vibrancy, d.vibrancy),
+        frost = frost,
+        thickness = (base.thickness * ratio(config.lensHeight, d.lensHeight)).coerceAtLeast(1f),
+        refractiveIndex = 1f + (base.refractiveIndex - 1f) * ratio(config.lensAmount, d.lensAmount),
+        glassColor = tinted(base.glassColor, config).copy(alpha = film.coerceIn(0f, 1f)),
+        rimLight = base.rimLight * ratio(config.highlightOpacity, d.highlightOpacity),
+        chromaticAberration = if (config.chromaticAberration) 4f * DISPERSION_SHARE else 0f,
+        edgeAbsorption = base.edgeAbsorption * (if (config.depthEffect) 2f else 1f),
+    )
+    val material = if (config.sheet) {
+        tuned.copy(
+            frostOpacity = 1f,
+            glassColor = (if (light) Color(0xFFF2F2F7) else Color(0xFF1C1C1E)).copy(alpha = 0.55f),
+        )
+    } else {
+        tuned
+    }
+    if (config.frost) return material
+    return material.copy(frost = 0f, blur = maxOf(material.blur, frost * 0.25f))
+}
+
+/**
+ * Whether the glass here sits on a light page. A page with ink of its own
+ * (the player, a playlist over its artwork) says what it is by that ink:
+ * light letters sit on a dark page. Elsewhere, the app's theme.
+ */
+@Composable
+fun isLightGlassPage(): Boolean =
+    !LocalGlassEffectConfig.current.darkGlass &&
+    (dev.lelonio.square.ui.theme.LocalInkOverride.current
+        ?.let { it.luminance() < 0.5f }
+        ?: dev.lelonio.square.ui.theme.LocalLightTheme.current)

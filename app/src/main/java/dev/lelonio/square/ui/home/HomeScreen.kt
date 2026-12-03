@@ -54,6 +54,7 @@ import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -114,6 +115,12 @@ private enum class Feed(@StringRes val label: Int, val chip: dev.lelonio.square.
      * and episodes come from a home of their own, asked for when the chip is.
      */
     PODCASTS(R.string.podcasts, null),
+    /**
+     * The year's Wrapped, as Spotify's app has it under its chip: the stories
+     * up top, then the account's Wrapped playlist and Spotify's hub for the
+     * year. Only while there is a Wrapped to show.
+     */
+    WRAPPED(R.string.wrapped_chip, null),
 }
 
 /**
@@ -187,6 +194,10 @@ fun HomeScreen(
     podcastShelves: List<dev.lelonio.square.data.HomeShelf> = emptyList(),
     podcastsLoading: Boolean = false,
     onWantPodcasts: () -> Unit = {},
+    /** Spotify's Wrapped hub, for the chip of it; asked for with [onWantWrapped]. */
+    wrappedShelves: List<dev.lelonio.square.data.HomeShelf> = emptyList(),
+    wrappedLoading: Boolean = false,
+    onWantWrapped: () -> Unit = {},
     /** An episode tile: played, not opened. */
     onPlayEpisode: (CatalogPlaylist, String) -> Unit = { _, _ -> },
 ) {
@@ -254,14 +265,38 @@ fun HomeScreen(
             // Only the chips that have something under them, and none at all
             // when Spotify's home did not answer: the page is then this app's
             // own sections, which is one view with nothing to filter.
-            val chips = remember(shelves) {
-                listOf(Feed.ALL) + Feed.entries.filter { entry ->
+            // The year's Wrapped, read once from Spotify; its chip shows only
+            // once it has come back with something.
+            val wrapped = dev.lelonio.square.data.SpotifyWrapped.stories
+                .collectAsStateWithLifecycle().value.orEmpty()
+            val chips = remember(shelves, wrapped.isNotEmpty()) {
+                // Right after "All", where Spotify's app puts its own.
+                listOf(Feed.ALL) + listOfNotNull(Feed.WRAPPED.takeIf { wrapped.isNotEmpty() }) + Feed.entries.filter { entry ->
                     entry.chip != null &&
                         shelves.any { dev.lelonio.square.data.TabContents.chipOf(it) == entry.chip }
                 } + listOfNotNull(Feed.PODCASTS.takeIf { shelves.isNotEmpty() })
             }
             val filter = chips.firstOrNull { it.name == filterName } ?: Feed.ALL
-            LaunchedEffect(filter) { if (filter == Feed.PODCASTS) onWantPodcasts() }
+            var wrappedOpen by rememberSaveable { mutableStateOf(false) }
+            LaunchedEffect(Unit) {
+                // The engine's token comes a moment after the home does on a
+                // cold start; asked for too early, it is not there yet.
+                repeat(30) {
+                    if (dev.lelonio.square.data.SpotifyWrapped.stories.value != null) return@LaunchedEffect
+                    val token = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                        dev.lelonio.square.nativecore.NativeBridge.accessToken()
+                    }
+                    if (token != null) {
+                        dev.lelonio.square.data.SpotifyWrapped.load(token)
+                        return@LaunchedEffect
+                    }
+                    kotlinx.coroutines.delay(2_000)
+                }
+            }
+            LaunchedEffect(filter) {
+                if (filter == Feed.PODCASTS) onWantPodcasts()
+                if (filter == Feed.WRAPPED) onWantWrapped()
+            }
             // Read once here rather than inside the rows: the label travels
             // with the play so the player can say where the song came from,
             // and that is a plain string by the time it leaves this screen.
@@ -279,6 +314,7 @@ fun HomeScreen(
                     .sortedByRecentlyOpened(playlistOrder)
             }
             val listState = rememberLazyListState()
+            HoldAtTopUntilTouched(listState)
 
             // How far the header has collapsed, 0 to 1.
             //
@@ -339,6 +375,26 @@ fun HomeScreen(
                     friends = friends,
                     onOpenFriends = onOpenFriends,
                 )
+                if (wrappedOpen) {
+                    WrappedStories(
+                        stories = wrapped,
+                        onPlay = { song ->
+                            onPlayFeed(
+                                listOf(
+                                    CatalogTrack(
+                                        uri = song.uri,
+                                        name = song.name,
+                                        artist = song.artist,
+                                        artworkUrl = song.cover,
+                                    ),
+                                ),
+                                0,
+                                "Wrapped",
+                            )
+                        },
+                        onDismiss = { wrappedOpen = false },
+                    )
+                }
 
                 AnimatedContent(
                     targetState = filter,
@@ -422,15 +478,26 @@ fun HomeScreen(
                 // placeholder the page arrived in two halves and shifted under
                 // whatever was being read.
                 run {
+                    // The Wrapped's own door, above its shelves.
+                    if (filter == Feed.WRAPPED && wrapped.isNotEmpty()) {
+                        item(key = "wrapped-hero") {
+                            WrappedHero(
+                                background = wrapped.first().background,
+                                onOpen = { wrappedOpen = true },
+                            )
+                        }
+                    }
                     val visible = when (filter) {
                         Feed.ALL -> shelves
                         Feed.PODCASTS -> podcastShelves
+                        Feed.WRAPPED -> wrappedShelves
                         else -> shelves.filter { dev.lelonio.square.data.TabContents.chipOf(it) == filter.chip }
                     }
                     // Their outline while they come, and a fade as they land
                     // rather than the rows appearing in one frame.
                     if (visible.isEmpty() &&
-                        ((shelvesLoading && filter == Feed.ALL) || (podcastsLoading && filter == Feed.PODCASTS))
+                        ((shelvesLoading && filter == Feed.ALL) || (podcastsLoading && filter == Feed.PODCASTS) ||
+                            (wrappedLoading && filter == Feed.WRAPPED))
                     ) {
                         items(SHELF_OUTLINES, key = { "shelf-outline-$it" }, contentType = { "skeleton" }) {
                             Box(Modifier.animateItem(fadeInSpec = null, placementSpec = null, fadeOutSpec = tween(200))) {
@@ -443,7 +510,9 @@ fun HomeScreen(
                     visible.forEachIndexed { index, shelf ->
                         item(key = "shelf-heading-$index-${shelf.title}", contentType = "shelf") {
                             Box(Modifier.animateItem(fadeInSpec = tween(320), placementSpec = null, fadeOutSpec = null)) {
-                                Heading(shelf.title)
+                                // The first sits just under the chips, which
+                                // carry the header's margin already.
+                                Heading(shelf.title, top = if (index == 0) 12.dp else 30.dp)
                             }
                         }
                         item(key = "shelf-$index-${shelf.title}", contentType = "shelf") {
@@ -760,7 +829,7 @@ private fun Header(
                     nameHeight = 22.dp,
                     plate = backdrop,
                     modifier = Modifier
-                        .padding(top = 4.dp)
+                        .padding(top = 10.dp)
                         .graphicsLayer {
                             val scale = 1f - 0.22f * collapse()
                             scaleX = scale
@@ -814,19 +883,149 @@ private fun Header(
 }
 
 @Composable
-private fun FilterRow(selected: Feed, chips: List<Feed>, backdrop: Backdrop, onSelect: (Feed) -> Unit) {
+private fun FilterRow(
+    selected: Feed,
+    chips: List<Feed>,
+    backdrop: Backdrop,
+    onSelect: (Feed) -> Unit,
+) {
     LazyRow(
         contentPadding = PaddingValues(horizontal = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.padding(top = 14.dp, bottom = 10.dp),
+        modifier = Modifier.padding(top = 18.dp, bottom = 6.dp).then(dev.lelonio.square.ui.components.SideScrollNoBack),
     ) {
         items(chips, key = { it.name }) { entry ->
-            dev.lelonio.square.ui.components.FilterChip(
-                label = stringResource(entry.label),
-                selected = entry == selected,
-                onClick = { onSelect(entry) },
+            if (entry == Feed.WRAPPED) {
+                WrappedChip(backdrop, selected = entry == selected) { onSelect(entry) }
+            } else {
+                dev.lelonio.square.ui.components.FilterChip(
+                    backdrop = backdrop,
+                    label = stringResource(entry.label),
+                    selected = entry == selected,
+                    onClick = { onSelect(entry) },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * The way into the year's Wrapped: a chip lit from inside by the same moving
+ * light as the play button of a mix, so it reads as an occasion rather than
+ * one more filter.
+ */
+@Composable
+private fun WrappedChip(backdrop: Backdrop, selected: Boolean, onClick: () -> Unit) {
+    dev.lelonio.square.ui.glass.LiquidButton(
+        onClick = onClick,
+        backdrop = backdrop,
+        interactionScale = 1.03f,
+        stretch = 0.3f,
+        contentHeight = 33.dp,
+        contentPadding = 0.dp,
+    ) {
+        Box(Modifier.height(33.dp), contentAlignment = Alignment.Center) {
+            dev.lelonio.square.ui.player.MixAurora(
+                Modifier.matchParentSize(),
+                shape = dev.lelonio.square.ui.glass.shapes.ContinuousCapsule,
+            )
+            // Chosen, it is lit as the other chips are, over its light.
+            if (selected) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .background(Color.White.copy(alpha = 0.22f), dev.lelonio.square.ui.glass.shapes.ContinuousCapsule),
+                )
+            }
+            Text(
+                stringResource(R.string.wrapped_chip),
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 14.dp),
             )
         }
+    }
+}
+
+/**
+ * The door to the stories at the top of the Wrapped chip, as Spotify's app
+ * has it: the intro's own animation behind the year's title and a button.
+ */
+@Composable
+private fun WrappedHero(background: dev.lelonio.square.data.SpotifyWrapped.Animation?, onOpen: () -> Unit) {
+    val shape = RoundedCornerShape(20.dp)
+    val year = remember { java.util.Calendar.getInstance().get(java.util.Calendar.YEAR) }
+    Box(
+        Modifier
+            .padding(horizontal = 20.dp, vertical = 12.dp)
+            .fillMaxWidth()
+            .height(220.dp)
+            .clip(shape)
+            .background(Color(0xFF121212)),
+        contentAlignment = Alignment.Center,
+    ) {
+        // Spotify's own banner, layer on layer; the intro's animation if it
+        // does not come.
+        var layers by remember { mutableStateOf<Boolean?>(null) }
+        LaunchedEffect(Unit) {
+            layers = dev.lelonio.square.data.SpotifyWrapped.banner.all { wrappedLoaded(it) }
+        }
+        // The intro's light, squeezed into the frame; Spotify's grain and
+        // moving edge over it.
+        background?.let { WrappedBackground(it, Modifier.matchParentSize(), squeeze = true) }
+        if (layers == true) {
+            dev.lelonio.square.data.SpotifyWrapped.banner.forEach {
+                WrappedBackground(it, Modifier.matchParentSize(), squeeze = true)
+            }
+        }
+        // A shade behind the words, which sit right on the brightest light.
+        Box(
+            Modifier
+                .matchParentSize()
+                .background(
+                    Brush.radialGradient(
+                        listOf(Color.Black.copy(alpha = 0.72f), Color.Black.copy(alpha = 0.35f), Color.Transparent),
+                    ),
+                ),
+        )
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                stringResource(R.string.wrapped_title, year),
+                color = Color(0xFFB9BAFF),
+                fontSize = 28.sp,
+                style = androidx.compose.ui.text.TextStyle(
+                    shadow = androidx.compose.ui.graphics.Shadow(Color.Black, blurRadius = 16f),
+                ),
+                fontFamily = wrappedFont(800, 150),
+                fontWeight = FontWeight(800),
+            )
+            Text(
+                stringResource(R.string.wrapped_subtitle),
+                color = Color.White,
+                style = androidx.compose.ui.text.TextStyle(
+                    shadow = androidx.compose.ui.graphics.Shadow(Color.Black, blurRadius = 12f),
+                ),
+                fontSize = 14.sp,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+            Text(
+                stringResource(R.string.wrapped_go),
+                color = Color.Black,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .padding(top = 22.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White)
+                    .padding(horizontal = 18.dp, vertical = 9.dp),
+            )
+        }
+        // The whole banner is the button. On top of everything: the
+        // animation under it is a view of its own that keeps the touches it
+        // gets, so a press handled underneath never arrived.
+        Box(Modifier.matchParentSize().pressable(onOpen, pressedScale = 0.98f))
     }
 }
 
@@ -1173,8 +1372,8 @@ private fun <T> Carousel(
 }
 
 @Composable
-private fun Heading(text: String, strapline: String? = null) {
-    Column(Modifier.padding(start = 24.dp, end = 24.dp, top = 30.dp)) {
+private fun Heading(text: String, strapline: String? = null, top: androidx.compose.ui.unit.Dp = 30.dp) {
+    Column(Modifier.padding(start = 24.dp, end = 24.dp, top = top)) {
         // Above the title, smaller and quieter, the way the service writes it:
         // "MIX", "START RADIO FROM A SONG", an artist's name. It is most of
         // what tells two shelves with the same title apart.
@@ -1203,7 +1402,10 @@ private fun Heading(text: String, strapline: String? = null) {
 @Composable
 private fun QuickPicks(tracks: List<CatalogTrack>, onPlay: (Int) -> Unit) {
     val columns = tracks.chunked(QUICK_PICK_ROWS)
-    val width = LocalConfiguration.current.screenWidthDp.dp - 44.dp
+    // A phone's width at most: wider, in landscape or on a tablet, a column
+    // was the whole screen with two lines of text at its edges and nothing
+    // between them (#180).
+    val width = (LocalConfiguration.current.screenWidthDp.dp - 44.dp).coerceAtMost(400.dp)
     LazyRow(
         contentPadding = PaddingValues(horizontal = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1271,11 +1473,12 @@ private fun ChipRow(
     LazyRow(
         contentPadding = PaddingValues(horizontal = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.padding(top = 16.dp),
+        modifier = Modifier.padding(top = 16.dp).then(dev.lelonio.square.ui.components.SideScrollNoBack),
     ) {
         items(chips, key = { it.title }) { chip ->
             val isSelected = chip.title == selected
             dev.lelonio.square.ui.components.FilterChip(
+                backdrop = backdrop,
                 label = chip.title,
                 selected = isSelected,
                 // Pressing the chip that is already on takes the filter off,
@@ -1363,6 +1566,7 @@ private fun YouTubeHome(
     }
 
     val listState = rememberLazyListState()
+    HoldAtTopUntilTouched(listState)
     // The same collapse the Spotify page has, read the same way; see the note
     // there. The header is a sibling of the list rather than its first item
     // precisely so it can shrink while the list scrolls under it.
@@ -1714,3 +1918,34 @@ private const val QUICK_PICK_MINIMUM = 8
 
 /** How deep that block goes before it starts a new column. */
 private const val QUICK_PICK_ROWS = 4
+
+/**
+ * Keeps a freshly opened home at its top until the listener moves it.
+ *
+ * At a cold start the page is drawn from what was kept, and the fresh shelves
+ * arrive a moment later, some of them above the ones already on screen. A lazy
+ * list keeps whichever item was first in view where it was, so the new ones
+ * went in above the fold and the home opened halfway down itself. Until a
+ * finger has touched the list, any such move is put back to the top.
+ *
+ * A page coming back already scrolled — the listener returning from a
+ * playlist — counts as touched from the start, so it is left where it was.
+ */
+@Composable
+private fun HoldAtTopUntilTouched(listState: androidx.compose.foundation.lazy.LazyListState) {
+    var touched by rememberSaveable {
+        mutableStateOf(listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0)
+    }
+    LaunchedEffect(listState) {
+        listState.interactionSource.interactions.collect {
+            if (it is androidx.compose.foundation.interaction.DragInteraction.Start) touched = true
+        }
+    }
+    LaunchedEffect(listState) {
+        androidx.compose.runtime.snapshotFlow {
+            listState.firstVisibleItemIndex != 0 || listState.firstVisibleItemScrollOffset != 0
+        }.collect { moved ->
+            if (moved && !touched) listState.scrollToItem(0)
+        }
+    }
+}

@@ -218,6 +218,7 @@ class DownloadQueue(
                     continue
                 }
 
+                youTubeOffline = false
                 val batch = pending.take(PARALLEL)
                 val currentUri = batch.firstOrNull()
                 publish(waiting = null, currentTrackUri = currentUri)
@@ -230,7 +231,9 @@ class DownloadQueue(
                 // Without this the pump would find them pending again
                 // immediately and spin at full speed against whatever said no.
                 if (outcomes.all { it == Outcome.NOT_NOW }) {
-                    publish(waiting = Waiting.ENGINE)
+                    // What is being waited for, said as it is: a YouTube song
+                    // held back is waiting for the network, not for Spotify.
+                    publish(waiting = if (youTubeOffline) Waiting.NETWORK else Waiting.ENGINE)
                     if (throttled) {
                         delay(coolOff)
                         coolOff = (coolOff * 2).coerceAtMost(MAX_COOL_OFF_MS)
@@ -332,7 +335,7 @@ class DownloadQueue(
                         coversTried += uri
                         // A YouTube Music song has no engine record to ask; its
                         // cover is the one the store kept with the song.
-                        val cover = if (uri.startsWith(YouTubeBackend.TRACK_PREFIX)) {
+                        val cover = if (YouTubeBackend.isSong(uri)) {
                             store.trackOf(uri)?.artworkUrl ?: return@async
                         } else {
                             runCatching { NativeBridge.downloadState(uri) }
@@ -378,8 +381,10 @@ class DownloadQueue(
 
         for (uri in missing) {
             extrasTried += uri
-            if (uri.startsWith(YouTubeBackend.TRACK_PREFIX)) {
+            if (YouTubeBackend.isSong(uri)) {
                 store.trackOf(uri)?.artworkUrl?.let { runCatching { DownloadExtras.keep(it, "art") } }
+                keepYouTubeLyrics(uri)
+                delay(TRACK_GAP_MS)
                 continue
             }
             // No sidecar is not a reason to skip: it carries the cover url the
@@ -424,7 +429,11 @@ class DownloadQueue(
             // The rest is Spotify's: its words, its tall pictures and its
             // Canvas are looked up by a Spotify track, and a YouTube Music song
             // would be asked about them on every run and never have them.
-            (!trackUri.startsWith(YouTubeBackend.TRACK_PREFIX) && needsSpotifyExtras(trackUri))
+            if (YouTubeBackend.isSong(trackUri)) {
+                !DownloadExtras.asked("lyrics", trackUri)
+            } else {
+                needsSpotifyExtras(trackUri)
+            }
 
     private fun needsSpotifyExtras(trackUri: String): Boolean =
         !DownloadExtras.asked("lyrics", trackUri) ||
@@ -451,7 +460,9 @@ class DownloadQueue(
     private enum class Outcome { DONE, FAILED, NOT_NOW }
 
     private suspend fun attempt(trackUri: String): Outcome {
-        if (trackUri.startsWith(YouTubeBackend.TRACK_PREFIX)) return attemptYouTube(trackUri)
+        // A YouTube song or video is fetched here, never by the Spotify engine:
+        // a video sent there waited on "Waiting for Spotify" for good (#159).
+        if (YouTubeBackend.isSong(trackUri)) return attemptYouTube(trackUri)
         val kbps = settings.quality.value.kbps
         val outcome = runCatching {
             withContext(Dispatchers.IO) { NativeBridge.downloadTrack(trackUri, kbps) }
@@ -508,6 +519,7 @@ class DownloadQueue(
         outcome.onSuccess { record ->
             store.onCompleted(trackUri, record)
             store.trackOf(trackUri)?.artworkUrl?.let { runCatching { DownloadExtras.keep(it, "art") } }
+            scope.launch { extrasSemaphore.withPermit { keepYouTubeLyrics(trackUri) } }
             return Outcome.DONE
         }
 
@@ -520,13 +532,42 @@ class DownloadQueue(
             // Taken off the list while it was coming.
             error is kotlinx.coroutines.CancellationException -> Outcome.FAILED
             // The network, which is worth another go once it is back.
-            error is java.io.IOException -> Outcome.NOT_NOW
+            error is java.io.IOException && !online() -> {
+                youTubeOffline = true
+                Outcome.NOT_NOW
+            }
+            // With the network up, a song YouTube will not hand over — an
+            // address that answers 403, a read that times out — is this
+            // song's failure, and goes through the store's backoff like any
+            // other. Waiting for it as for the network kept it at the head
+            // of a one-at-a-time queue forever: two or three songs arrived
+            // and the rest sat on "Cancel download" (#129).
             else -> {
                 store.onFailed(trackUri, error?.message.orEmpty().ifEmpty { "download failed" })
                 Outcome.FAILED
             }
         }
     }
+
+    /**
+     * Whether there is a network that says it reaches the internet.
+     *
+     * Not whether the system has validated it: behind a VPN or a private DNS
+     * that check can fail on a network that works, and a YouTube song waited
+     * for it for ever (#159, #162). An error on a network that is there goes
+     * through the store's backoff instead, and is tried again.
+     */
+    private fun online(): Boolean {
+        val manager = connectivity ?: return false
+        val capabilities = manager.activeNetwork
+            ?.let(manager::getNetworkCapabilities)
+            ?: return false
+        return capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    /** Set when a YouTube song was held back for the network, not the engine. */
+    @Volatile
+    private var youTubeOffline = false
 
     /**
      * Everything a downloaded song carries besides the song: the sleeve, the
@@ -542,6 +583,40 @@ class DownloadQueue(
         }
         keepRemainingExtras(trackUri)
     }
+
+    /**
+     * The words of a YouTube Music song, kept with its download.
+     *
+     * Its cover was the only extra kept, and the words only when the song had
+     * been played online with them on screen: a song downloaded and then
+     * played offline had none, and "request again" did not ask either. Asked
+     * from the same lyrics sources the player uses; a song with none is noted,
+     * so it is not asked about on every run, and a failure to ask is not.
+     */
+    private suspend fun keepYouTubeLyrics(trackUri: String) {
+        if (DownloadExtras.asked("lyrics", trackUri)) return
+        val track = store.trackOf(trackUri) ?: return
+        val query = dev.lelonio.square.backend.lyrics.LyricsQuery(
+            trackUri,
+            track.name.orEmpty(),
+            track.artist.orEmpty(),
+            track.durationMs ?: 0L,
+        )
+        runCatching { dev.lelonio.square.backend.lyrics.LyricsLibrary.lyrics(query) }
+            .onSuccess { found ->
+                if (found == null) {
+                    DownloadExtras.note("lyrics", trackUri)
+                } else {
+                    DownloadExtras.rememberLyrics(
+                        trackUri,
+                        lyricsJson.encodeToString(dev.lelonio.square.data.Lyrics.serializer(), found),
+                    )
+                }
+            }
+            .onFailure { android.util.Log.i("SquareDownloads", "lyrics for $trackUri: $it") }
+    }
+
+    private val lyricsJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
 
     private suspend fun keepRemainingExtras(trackUri: String) {
         runCatching {
@@ -699,6 +774,14 @@ class DownloadQueue(
             Link.METERED
         }
     }
+
+    /**
+     * Whether a download asked for now would wait for Wi‑Fi rather than start.
+     *
+     * Read off the connection as it is, not the watched one: the watch runs
+     * only while the queue does, and this is asked before it starts.
+     */
+    fun waitsForWifi(): Boolean = settings.wifiOnly.value && link() == Link.METERED
 
     /** Null when downloading may go ahead, otherwise what it is waiting for. */
     private fun allowed(): Waiting? {

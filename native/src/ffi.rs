@@ -345,6 +345,77 @@ pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeRoo
 }
 
 #[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSetInRootlist(
+    mut env: JNIEnv,
+    _class: JClass,
+    uri: JString,
+    keep: jboolean,
+) {
+    let uri = read_string(&mut env, &uri);
+    guard(&mut env, "SetInRootlist", || catalog::set_in_rootlist(&uri?, keep != 0));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSetPlaylistDetails(
+    mut env: JNIEnv,
+    _class: JClass,
+    uri: JString,
+    name: JString,
+    description: JString,
+) {
+    let uri = read_string(&mut env, &uri);
+    let name = read_string(&mut env, &name);
+    let description = read_string(&mut env, &description);
+    guard(&mut env, "SetPlaylistDetails", || catalog::set_playlist_details(&uri?, &name?, &description?));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeCreatePlaylist(
+    mut env: JNIEnv,
+    _class: JClass,
+    name: JString,
+    description: JString,
+    public: jboolean,
+) -> jstring {
+    let name = read_string(&mut env, &name);
+    let description = read_string(&mut env, &description);
+    guard_string(&mut env, "CreatePlaylist", || catalog::create_playlist(&name?, &description?, public != 0))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativePlaylistPublic(
+    mut env: JNIEnv,
+    _class: JClass,
+    uri: JString,
+) -> jstring {
+    let uri = read_string(&mut env, &uri);
+    guard_string(&mut env, "PlaylistPublic", || catalog::playlist_public(&uri?))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSetPlaylistPublic(
+    mut env: JNIEnv,
+    _class: JClass,
+    uri: JString,
+    public: jboolean,
+) {
+    let uri = read_string(&mut env, &uri);
+    guard(&mut env, "SetPlaylistPublic", || catalog::set_playlist_public(&uri?, public != 0));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSetPlaylistCover(
+    mut env: JNIEnv,
+    _class: JClass,
+    uri: JString,
+    token: JString,
+) {
+    let uri = read_string(&mut env, &uri);
+    let token = read_string(&mut env, &token);
+    guard(&mut env, "SetPlaylistCover", || catalog::set_playlist_cover(&uri?, &token?));
+}
+
+#[no_mangle]
 pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeContextTracks(
     mut env: JNIEnv,
     _class: JClass,
@@ -367,6 +438,38 @@ pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeAcc
     _class: JClass,
 ) -> jstring {
     guard_string(&mut env, "AccessToken", catalog::access_token)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeTracksMixAnalysis(
+    mut env: JNIEnv,
+    _class: JClass,
+    uris: JString,
+) -> jstring {
+    let uris = match read_string(&mut env, &uris) {
+        Ok(value) => value,
+        Err(message) => {
+            let _ = env.throw_new(EXCEPTION, message);
+            return JObject::null().into_raw() as jstring;
+        }
+    };
+    guard_string(&mut env, "TracksMixAnalysis", || catalog::tracks_mix_analysis(&uris))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeTracksAudioAttributes(
+    mut env: JNIEnv,
+    _class: JClass,
+    uris: JString,
+) -> jstring {
+    let uris = match read_string(&mut env, &uris) {
+        Ok(value) => value,
+        Err(message) => {
+            let _ = env.throw_new(EXCEPTION, message);
+            return JObject::null().into_raw() as jstring;
+        }
+    };
+    guard_string(&mut env, "TracksAudioAttributes", || catalog::tracks_audio_attributes(&uris))
 }
 
 #[no_mangle]
@@ -457,6 +560,22 @@ pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativePla
         }
     };
     guard_string(&mut env, "PlaylistMine", || catalog::playlist_mine(&uri))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativePlaylistMix(
+    mut env: JNIEnv,
+    _class: JClass,
+    uri: JString,
+) -> jstring {
+    let uri = match read_string(&mut env, &uri) {
+        Ok(value) => value,
+        Err(message) => {
+            let _ = env.throw_new(EXCEPTION, message);
+            return JObject::null().into_raw() as jstring;
+        }
+    };
+    guard_string(&mut env, "PlaylistMix", || catalog::playlist_mix(&uri))
 }
 
 #[no_mangle]
@@ -552,6 +671,47 @@ pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSpi
     engine::spirc_lost() as jboolean
 }
 
+/// Whether the player is still putting audio out; see sink::sounding.
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeIsSounding(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    crate::sink::sounding() as jboolean
+}
+
+/// The bitrate, in kbit/s, of the song playing now; 0 before the first.
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativePlayingKbps(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    librespot_playback::player::PLAYING_KBPS.load(std::sync::atomic::Ordering::Relaxed) as jint
+}
+
+/// The format of the song playing, as shown: see `PLAYING_CODEC`.
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativePlayingCodec(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let codec = librespot_playback::player::PLAYING_CODEC
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+    env.new_string(codec).map(|s| s.into_raw()).unwrap_or(std::ptr::null_mut())
+}
+
+/// Keeps this device out of the account's device lists (Soloist plays here).
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSetConnectHidden(
+    _env: JNIEnv,
+    _class: JClass,
+    hidden: jni::sys::jboolean,
+) {
+    librespot_connect::HIDE_DEVICE.store(hidden != 0, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Rebuilds the player with a new bitrate and crossfade.
 #[no_mangle]
 pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSetQuality(
@@ -563,6 +723,29 @@ pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSet
     guard(&mut env, "SetQuality", || {
         engine::set_quality(bitrate_kbps, crossfade_ms)
     });
+}
+
+/// Loudness normalisation on or off, and its pregain; see `engine::set_normalisation`.
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSetNormalisation(
+    mut env: JNIEnv,
+    _class: JClass,
+    on: jboolean,
+    pregain_db: jni::sys::jfloat,
+) {
+    guard(&mut env, "SetNormalisation", || {
+        engine::set_normalisation(on == JNI_TRUE, pregain_db as f64)
+    });
+}
+
+/// See `engine::set_keep_sounding`.
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSetKeepSounding(
+    _env: JNIEnv,
+    _class: JClass,
+    on: jboolean,
+) {
+    engine::set_keep_sounding(on == JNI_TRUE);
 }
 
 /// Changes the quality asked for from the next track on, with no rebuild.
@@ -623,6 +806,22 @@ pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSet
     enabled: jboolean,
 ) {
     guard(&mut env, "SetHoldEnd", || engine::set_hold_end(enabled != 0));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSetMixPlan(
+    mut env: JNIEnv,
+    _class: JClass,
+    json: JString,
+) {
+    let json = match read_string(&mut env, &json) {
+        Ok(value) => value,
+        Err(message) => {
+            let _ = env.throw_new(EXCEPTION, message);
+            return;
+        }
+    };
+    guard(&mut env, "SetMixPlan", || engine::set_mix_plan(&json));
 }
 
 #[no_mangle]
@@ -810,6 +1009,21 @@ pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeRem
     guard_string(&mut env, "RemoteState", || Ok(crate::remote::state_json()))
 }
 
+/// Any spclient request as this session, for a probe; see remote::raw.
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSpclient(
+    mut env: JNIEnv,
+    _class: JClass,
+    method: JString,
+    path: JString,
+    body: JString,
+) -> jstring {
+    let method = read_string(&mut env, &method);
+    let path = read_string(&mut env, &path);
+    let body = read_string(&mut env, &body);
+    guard_string(&mut env, "Spclient", || crate::remote::raw(&method?, &path?, body?))
+}
+
 /// Every Connect device the account can see, this one included.
 #[no_mangle]
 pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeRemoteDevices(
@@ -876,6 +1090,17 @@ pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSet
     only: jboolean,
 ) {
     engine::set_offline_only(only == JNI_TRUE);
+}
+
+/// Whether the phone has a network carrying anything; see
+/// `engine::set_network_gone`.
+#[no_mangle]
+pub extern "system" fn Java_dev_lelonio_square_nativecore_NativeBridge_nativeSetNetworkGone(
+    _env: JNIEnv,
+    _class: JClass,
+    gone: jboolean,
+) {
+    engine::set_network_gone(gone == JNI_TRUE);
 }
 
 // --------------------------------------------------------------- downloads

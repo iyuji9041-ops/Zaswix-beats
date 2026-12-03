@@ -14,6 +14,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.horizontalScroll
+import dev.lelonio.square.ui.components.horizontalEdgeFade
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -372,6 +373,26 @@ internal fun EffectsPanel(
             onReset = { onReverb(0f) },
         )
 
+        // How late the words come, for the headphones in use (#143): the
+        // sound reaches Bluetooth headphones a moment after the player has
+        // it, and the words are timed to the player. Kept per output, so the
+        // phone's speaker stays as it was.
+        val context = androidx.compose.ui.platform.LocalContext.current
+        val store = remember(context) {
+            (context.applicationContext as dev.lelonio.square.SquareApplication).preferences
+        }
+        val output = rememberAudioOutput()
+        val offsets by store.lyricsOffsets.collectAsStateWithLifecycle()
+        EffectSlider(
+            label = stringResource(R.string.lyrics_delay) + (output.name?.let { " · $it" } ?: ""),
+            value = (offsets[output.key] ?: 0) / 1000f,
+            scale = DelayScale,
+            reading = { "%+.2f s".format(it) },
+            backdrop = backdrop,
+            onChange = { store.setLyricsOffset(output.key, (it * 1000).roundToInt()) },
+            onReset = { store.setLyricsOffset(output.key, 0) },
+        )
+
         SleepTimerRow()
     }
 }
@@ -407,10 +428,13 @@ private fun SleepTimerRow() {
         modifier = Modifier.padding(top = 24.dp, bottom = 8.dp),
     )
 
+    val rowScroll = rememberScrollState()
     Row(
         Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+            .then(dev.lelonio.square.ui.components.SideScrollNoBack)
+            .horizontalEdgeFade(rowScroll)
+            .horizontalScroll(rowScroll),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -502,10 +526,13 @@ private fun PresetRow(
         modifier = Modifier.padding(bottom = 8.dp),
     )
 
+    val rowScroll = rememberScrollState()
     Row(
         Modifier
             .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
+            .then(dev.lelonio.square.ui.components.SideScrollNoBack)
+            .horizontalEdgeFade(rowScroll)
+            .horizontalScroll(rowScroll),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -576,24 +603,14 @@ private fun PresetRow(
 
 @Composable
 private fun SavePresetDialog(onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
-    var name by remember { mutableStateOf("") }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(R.string.save_preset)) },
-        text = {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                singleLine = true,
-                label = { Text(stringResource(R.string.name)) },
-            )
-        },
-        confirmButton = {
-            TextButton(onClick = { onConfirm(name) }) { Text(stringResource(R.string.save)) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
-        },
+    // Upstream's GlassSheet with a field, as every question for a name is.
+    dev.lelonio.square.ui.components.NameDialog(
+        title = stringResource(R.string.save_preset),
+        initial = "",
+        confirmLabel = stringResource(R.string.save),
+        placeholder = stringResource(R.string.name),
+        onConfirm = onConfirm,
+        onDismiss = onDismiss,
     )
 }
 
@@ -618,6 +635,13 @@ private object RatioScale : SliderScale {
     override val positions = -1f..1f
     override fun position(value: Float) = (ln(value.toDouble()) / ln(2.0)).toFloat()
     override fun value(position: Float) = 2f.pow(position)
+}
+
+/** Seconds either way, the words later to the right. */
+private object DelayScale : SliderScale {
+    override val positions = -1f..1f
+    override fun position(value: Float) = value
+    override fun value(position: Float) = position
 }
 
 /** For a plain amount, where the number already means what it says. */
@@ -673,7 +697,12 @@ private fun EffectSlider(
                 color = GlassInk,
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
-                    .clickable(onClick = onReset)
+                    .clickable {
+                        // Or the thumb stays on the dragged value while the
+                        // player goes back to normal under it.
+                        dragged = null
+                        onReset()
+                    }
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             )
         }

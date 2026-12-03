@@ -21,7 +21,7 @@ use librespot_playback::{
 };
 use crate::events::{self, EndReason, EventService, Listen};
 use once_cell::sync::OnceCell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -226,6 +226,9 @@ struct Bundle {
     /// of a command. The player is still there, and a downloaded track still
     /// plays through it — which is the whole of what offline means here.
     spirc: Option<Spirc>,
+    /// The number its sink and forwarder carry; made live when it is installed
+    /// by [`reconnect_beside`], at once by everything else.
+    generation: u64,
 }
 
 impl Bundle {
@@ -423,6 +426,9 @@ pub fn start(
         // than handed over as a list, since downloads come and go while the
         // player is running; see downloads::lookup.
         download_lookup: Some(crate::downloads::lookup()),
+        // What a streamed song needs to be played again from the cache with
+        // no connection; see downloads::remember_heard.
+        heard: Some(crate::downloads::heard_sink()),
         // And whether anything else may be played at all. Offline — by the
         // listener's own switch, or because the engine has no session — a track
         // with no file fails to load rather than being fetched.
@@ -445,8 +451,10 @@ pub fn start(
         // back. The pregain is what puts it back — Spotify's own "loud" setting
         // is about three decibels over its normal one, and a couple more brings
         // this level with apps that do no normalisation at all.
-        normalisation: true,
-        normalisation_pregain_db: 5.0,
+        // On, and how much is put back, as the listener sets it; see
+        // [`set_normalisation`]. Five decibels until told otherwise.
+        normalisation: NORMALISATION.load(Ordering::SeqCst),
+        normalisation_pregain_db: PREGAIN_CENTI_DB.load(Ordering::SeqCst) as f64 / 100.0,
         // The limiter, not a flat scale: with five decibels added, the loudest
         // moments of a loud master would otherwise clip.
         normalisation_method: NormalisationMethod::Dynamic,
@@ -620,7 +628,7 @@ fn build_bundle(
     // Spirc task ends a little later, and it ends the same way a lost one does;
     // without a number to check, that tidy ending would land on the bundle that
     // replaced it and mark a device that is perfectly alive as gone.
-    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = issue_generation();
 
     // Cloned before the async block takes ownership of the Arc as a `dyn Mixer`.
     let mixer_for_spirc: Arc<dyn Mixer> = mixer.clone();
@@ -708,17 +716,33 @@ fn build_bundle(
                 move || Box::new(crate::sink::AndroidSink::new(AudioFormat::S16, generation)),
             );
 
-            let connected = Spirc::new(
+            // Given up on when the network goes, or after a while. On mobile
+            // data with no coverage the handshake neither finishes nor fails:
+            // the socket opens and nothing comes back. No player exists until
+            // it ends, so a downloaded song tapped in the meantime was
+            // refused as "reconnecting" for as long as the phone had no
+            // signal. Given up on, it fails like any other handshake, and the
+            // engine starts on what is on the phone.
+            let handshake = Spirc::new(
                 connect_config.clone(),
                 session.clone(),
                 credentials.clone(),
                 player.clone(),
                 mixer_for_spirc.clone(),
-            )
-            .await;
+            );
+            let connected = tokio::select! {
+                result = handshake => result.map_err(|e| e.to_string()),
+                why = handshake_abandoned() => Err(why.to_string()),
+            };
 
             let (spirc, spirc_task) = match connected {
                 Ok(pair) => pair,
+                Err(e) if NETWORK_GONE.load(Ordering::SeqCst) || e == HANDSHAKE_TIMED_OUT => {
+                    // Not the credential's fault: it is kept, and the next
+                    // one is not tried on a network that answers nothing.
+                    session.shutdown();
+                    return Err(format!("connect failed: {e}"));
+                }
                 Err(e) => {
                     session.shutdown();
                     failure = format!("connect failed: {e}");
@@ -795,13 +819,17 @@ fn build_bundle(
     spawn_event_forwarder(rt, player.clone(), events_tx.clone(), generation);
 
     // A fresh bundle has a live Connect device again, whatever the last one
-    // ended up as.
-    SPIRC_LOST.store(false, Ordering::SeqCst);
+    // ended up as. Built beside a playing one, not until it takes over: the
+    // installed bundle's device is the one still lost until then.
+    if !DEFER_LIVE.load(Ordering::SeqCst) {
+        SPIRC_LOST.store(false, Ordering::SeqCst);
+    }
 
     Ok(Bundle {
         session,
         player,
         spirc: Some(spirc),
+        generation,
     })
 }
 
@@ -825,6 +853,39 @@ fn local_load(uris: &[String], index: u32, play: bool, position_ms: u32) -> Engi
     let parsed = SpotifyUri::from_uri(uri).map_err(|e| format!("bad uri {uri}: {e}"))?;
     log::info!("offline: loading {uri} at {position_ms}ms, play={play}");
     with_bundle(|e| e.player.load(parsed, play, position_ms))
+}
+
+/// Set by the app while it has no network that carries anything.
+///
+/// What [`handshake_abandoned`] watches. Not [`OFFLINE_ONLY`]: that one is
+/// also on while a session is being looked for again, and giving up on that
+/// handshake because of it would mean never getting the session back.
+static NETWORK_GONE: AtomicBool = AtomicBool::new(false);
+
+/// Told by the app's network watch whether a network is carrying anything.
+pub fn set_network_gone(gone: bool) {
+    if NETWORK_GONE.swap(gone, Ordering::SeqCst) != gone {
+        log::info!("network {}", if gone { "gone" } else { "back" });
+    }
+}
+
+/// How long a handshake may take before it is given up as going nowhere.
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
+const HANDSHAKE_TIMED_OUT: &str = "the handshake timed out";
+
+/// Ends when a handshake is not worth waiting for: the network went, or
+/// [`HANDSHAKE_LIMIT`] passed.
+async fn handshake_abandoned() -> &'static str {
+    let started = std::time::Instant::now();
+    loop {
+        if NETWORK_GONE.load(Ordering::SeqCst) {
+            return "the network is gone";
+        }
+        if started.elapsed() >= HANDSHAKE_LIMIT {
+            return HANDSHAKE_TIMED_OUT;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
 /// Set by the app when only downloads may be played.
@@ -879,7 +940,7 @@ fn build_offline_bundle(
     )
     .map_err(|e| format!("cache failed: {e}"))?;
 
-    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = issue_generation();
 
     // Inside the runtime, not beside it. `Session::new` registers tasks of its
     // own the moment it is built, and off a runtime thread that is not an error
@@ -907,6 +968,7 @@ fn build_offline_bundle(
         session,
         player,
         spirc: None,
+        generation,
     })
 }
 
@@ -916,6 +978,22 @@ static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// The current bundle's number, for anything holding an older one.
 pub(crate) fn live_generation() -> u64 {
     GENERATION.load(Ordering::SeqCst)
+}
+
+/// The last number handed to a bundle, live or not yet.
+static ISSUED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Set while [`reconnect_beside`] builds: the new bundle's number is not made
+/// live until it is installed, so the player still playing keeps its output.
+static DEFER_LIVE: AtomicBool = AtomicBool::new(false);
+
+/// A number for a bundle being built, live at once unless [`DEFER_LIVE`].
+fn issue_generation() -> u64 {
+    let generation = ISSUED.fetch_add(1, Ordering::SeqCst) + 1;
+    if !DEFER_LIVE.load(Ordering::SeqCst) {
+        GENERATION.store(generation, Ordering::SeqCst);
+    }
+    generation
 }
 
 /// Feeds one player's events to the engine-wide pump, and preloads ahead of it.
@@ -936,8 +1014,14 @@ fn spawn_event_forwarder(
         let mut preloaded: Option<String> = None;
 
         while let Some(event) = events.recv().await {
-            if GENERATION.load(Ordering::SeqCst) != generation {
+            let live = GENERATION.load(Ordering::SeqCst);
+            if live > generation {
                 break;
+            }
+            // Built beside a playing bundle and not installed yet: nothing it
+            // says is about what the listener hears.
+            if live < generation {
+                continue;
             }
 
             match &event {
@@ -955,6 +1039,13 @@ fn spawn_event_forwarder(
                 &event
             {
                 track_started(&uri_string(track_id));
+            }
+
+            // A track loaded again is a new chance at its successor: the same
+            // song twice in a row in the queue, or one played again, would
+            // otherwise never have the track after it warmed up.
+            if let PlayerEvent::Loading { .. } = &event {
+                preloaded = None;
             }
 
             // Warm up the next track — but not the instant this one starts.
@@ -1011,6 +1102,38 @@ pub fn set_quality(bitrate_kbps: i32, crossfade_ms: i32) -> EngineResult<()> {
     reconnect()
 }
 
+/// Whether loudness normalisation is on, as the listener last set it.
+static NORMALISATION: AtomicBool = AtomicBool::new(true);
+/// The normalisation's pregain, in hundredths of a decibel.
+static PREGAIN_CENTI_DB: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(500);
+
+/// Loudness normalisation on or off, and how many decibels over Spotify's
+/// target it brings songs to. What the next player is built with: fixed for
+/// a player's life, like the crossfade, so a change while one runs is heard
+/// once the caller has it built again (see [`set_quality`]).
+/// Whether the song playing goes on after the account's playback leaves this
+/// device, for the app to fade out: see `librespot_connect::KEEP_SOUNDING`.
+pub fn set_keep_sounding(on: bool) {
+    librespot_connect::KEEP_SOUNDING.store(on, Ordering::SeqCst);
+}
+
+pub fn set_normalisation(on: bool, pregain_db: f64) -> EngineResult<()> {
+    let centi = (pregain_db * 100.0).round() as i32;
+    let was_on = NORMALISATION.swap(on, Ordering::SeqCst);
+    let was_centi = PREGAIN_CENTI_DB.swap(centi, Ordering::SeqCst);
+    if was_on == on && was_centi == centi {
+        return Ok(());
+    }
+    {
+        let mut guard = ENGINE.lock().map_err(|_| "engine mutex poisoned")?;
+        let Some(engine) = guard.as_mut() else { return Ok(()) };
+        engine.recipe.player_config.normalisation = on;
+        engine.recipe.player_config.normalisation_pregain_db = centi as f64 / 100.0;
+    }
+    log::info!("normalisation {} at {:+.1} dB", if on { "on" } else { "off" }, pregain_db);
+    Ok(())
+}
+
 /// Changes the quality of what is asked for next, without rebuilding anything.
 ///
 /// The bitrate is read while a track is being loaded, to put the formats it
@@ -1060,6 +1183,29 @@ pub fn set_hold_end(enabled: bool) -> EngineResult<()> {
         bundle.player.set_hold_end(enabled);
     }
     Ok(())
+}
+
+/// The transition into the next song of a mixed playlist, as JSON
+/// `{from, outMs, fadeMs, to, inMs}`, or empty for none; see
+/// librespot-playback's MixPlan. Set by the app for the pair that is next.
+pub fn set_mix_plan(json: &str) -> EngineResult<()> {
+    let plan = if json.trim().is_empty() {
+        None
+    } else {
+        let value: serde_json::Value =
+            serde_json::from_str(json).map_err(|e| format!("bad mix plan: {e}"))?;
+        let text = |key: &str| value[key].as_str().map(str::to_string);
+        let number = |key: &str| value[key].as_u64().map(|n| n as u32);
+        Some(librespot_playback::player::MixPlan {
+            from: text("from").ok_or("mix plan without from")?,
+            out_ms: number("outMs").ok_or("mix plan without outMs")?,
+            fade_ms: number("fadeMs").ok_or("mix plan without fadeMs")?,
+            to: text("to").ok_or("mix plan without to")?,
+            in_ms: number("inMs").unwrap_or(0),
+            speed_in: value["speedIn"].as_f64().map(|v| v as f32).filter(|v| (0.5..2.0).contains(v)).unwrap_or(1.0),
+        })
+    };
+    with_bundle(|bundle| bundle.player.set_mix_plan(plan))
 }
 
 /// What the app's sleep timer is doing, for the state other devices read:
@@ -1151,6 +1297,16 @@ pub fn reconnect() -> EngineResult<()> {
         // first is still building.
         return Ok(());
     }
+    if OFFLINE.load(Ordering::SeqCst) {
+        let result = reconnect_from_offline();
+        RECONNECTING.store(false, Ordering::SeqCst);
+        return result;
+    }
+    if crate::sink::sounding() {
+        let result = reconnect_beside();
+        RECONNECTING.store(false, Ordering::SeqCst);
+        return result;
+    }
     let taken = (|| -> EngineResult<_> {
         let mut guard = ENGINE.lock().map_err(|_| "engine mutex poisoned")?;
         let engine = guard.as_mut().ok_or("engine not started")?;
@@ -1219,6 +1375,131 @@ pub fn reconnect() -> EngineResult<()> {
     });
     RECONNECTING.store(false, Ordering::SeqCst);
     installed
+}
+
+/// [`reconnect`] while the player is still putting music out: the new session
+/// is built beside it, and the music goes on until the new one takes over.
+///
+/// The session dies with the network; the track playing often does not need
+/// it: a download, a song whole in the cache, the part of a stream already
+/// here. Throwing the player away first, as a reconnection otherwise does,
+/// stopped that music the moment the network came back and left silence for
+/// the length of a handshake. Here the old player plays through the
+/// handshake, muted only when the new bundle is installed; the app then
+/// starts the same song on the new player where it had got to.
+///
+/// The old device is already gone (that is why this runs), so the two
+/// bundles are not two devices in the account's list. A handshake that fails
+/// leaves the old player playing, and the next try comes from the keeper.
+fn reconnect_beside() -> EngineResult<()> {
+    let (handle, recipe, mixer, events_tx) = {
+        let guard = ENGINE.lock().map_err(|_| "engine mutex poisoned")?;
+        let engine = guard.as_ref().ok_or("engine not started")?;
+        (
+            engine.rt.handle().clone(),
+            engine.recipe.clone(),
+            engine.mixer.clone(),
+            engine.events_tx.clone(),
+        )
+    };
+
+    log::info!("reconnecting beside the music still playing");
+    DEFER_LIVE.store(true, Ordering::SeqCst);
+    let built = build_bundle(&handle, &recipe, &mixer, &events_tx);
+    DEFER_LIVE.store(false, Ordering::SeqCst);
+    let bundle = match built {
+        Ok(bundle) => bundle,
+        Err(e) => {
+            log::warn!("{e}; the old player left playing");
+            return Err(e);
+        }
+    };
+
+    let generation = bundle.generation;
+    let old = {
+        let mut guard = ENGINE.lock().map_err(|_| "engine mutex poisoned")?;
+        let engine = guard.as_mut().ok_or("engine not started")?;
+        let old = engine.bundle.replace(bundle);
+        GENERATION.store(generation, Ordering::SeqCst);
+        SPIRC_LOST.store(false, Ordering::SeqCst);
+        old
+    };
+    OFFLINE.store(false, Ordering::SeqCst);
+    log::info!("reconnected");
+    if let Some(old) = old {
+        log::info!("discarding the old session");
+        crate::remote::clear();
+        if let Some(spirc) = old.spirc.as_ref() {
+            let _ = spirc.disconnect(true);
+            let _ = spirc.shutdown();
+        }
+        old.player.stop();
+        old.session.shutdown();
+        crate::sink::silence();
+    }
+    Ok(())
+}
+
+/// [`reconnect`] from an offline engine: the new session is built beside the
+/// offline player rather than in place of it.
+///
+/// Offline, the player is what is playing the downloads, and the tries to get
+/// a session back come every minute for as long as the phone has a network
+/// that does not answer. Each one used to throw the player away first and put
+/// an offline one back when the handshake timed out, so a downloaded song
+/// played until the next try and stopped there, for good, until the listener
+/// skipped. Here the offline bundle stays installed, and answering commands,
+/// while the handshake runs; a try that fails leaves it exactly as it was, and
+/// only a session that is really there replaces it.
+///
+/// An offline bundle has no Connect device, so the two existing for the
+/// length of the handshake are not two devices in the account's list.
+fn reconnect_from_offline() -> EngineResult<()> {
+    let (handle, recipe, mixer, events_tx) = {
+        let guard = ENGINE.lock().map_err(|_| "engine mutex poisoned")?;
+        let engine = guard.as_ref().ok_or("engine not started")?;
+        (
+            engine.rt.handle().clone(),
+            engine.recipe.clone(),
+            engine.mixer.clone(),
+            engine.events_tx.clone(),
+        )
+    };
+
+    // Its number made live only once it is installed, as beside a playing
+    // bundle: a try that fails must leave the offline player's output and
+    // events its own. Taken at the start of the build, a failed try muted the
+    // offline player and dropped everything it said, so a song loaded from
+    // the phone sat on "loading" and never played.
+    DEFER_LIVE.store(true, Ordering::SeqCst);
+    let built = build_bundle(&handle, &recipe, &mixer, &events_tx);
+    DEFER_LIVE.store(false, Ordering::SeqCst);
+    let bundle = match built {
+        Ok(bundle) => bundle,
+        Err(e) => {
+            log::warn!("{e}; staying offline, the player left playing");
+            return if e == PREMIUM_REQUIRED { Err(e) } else { Ok(()) };
+        }
+    };
+
+    let generation = bundle.generation;
+    let old = {
+        let mut guard = ENGINE.lock().map_err(|_| "engine mutex poisoned")?;
+        let engine = guard.as_mut().ok_or("engine not started")?;
+        let old = engine.bundle.replace(bundle);
+        GENERATION.store(generation, Ordering::SeqCst);
+        SPIRC_LOST.store(false, Ordering::SeqCst);
+        old
+    };
+    OFFLINE.store(false, Ordering::SeqCst);
+    log::info!("reconnected");
+    if let Some(old) = old {
+        log::info!("discarding the offline player");
+        old.player.stop();
+        old.session.shutdown();
+        crate::sink::silence();
+    }
+    Ok(())
 }
 
 /// Forward player events to Kotlin. Runs for the life of the engine.
@@ -1316,6 +1597,24 @@ fn spawn_event_pump(
                     PlayerEvent::Unavailable { track_id, .. } => {
                         ("unavailable", uri_string(&track_id), 0)
                     }
+                    // Where a seek actually landed, and where the player says
+                    // it really is when that differs from the clock: the app
+                    // moves its progress bar to these rather than waiting up
+                    // to a second for the next "position".
+                    PlayerEvent::Seeked {
+                        track_id,
+                        position_ms,
+                        ..
+                    } => ("seeked", uri_string(&track_id), position_ms as i64),
+                    PlayerEvent::PositionCorrection {
+                        track_id,
+                        position_ms,
+                        ..
+                    } => (
+                        "position_correction",
+                        uri_string(&track_id),
+                        position_ms as i64,
+                    ),
                     // Connect-protocol and volume events are not surfaced yet.
                     _ => continue,
                 };
@@ -1681,6 +1980,9 @@ static CONTEXT_URI: Mutex<String> = Mutex::new(String::new());
 /// [`preload_after`].
 static QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// Where in [`QUEUE`] playback was last known to be; see [`queue_position`].
+static QUEUE_AT: AtomicUsize = AtomicUsize::new(0);
+
 /// How much of the phone the cached audio may take: 512 MB.
 const AUDIO_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
 
@@ -1727,7 +2029,11 @@ fn sweep_stale_downloads(dir: &str) {
 pub const PREMIUM_REQUIRED: &str = "premium account required";
 
 /// How far into a track its successor is fetched, in milliseconds.
-const PRELOAD_AFTER_MS: u32 = 5_000;
+///
+/// Long enough that a run of skips, each landing on a track for a moment,
+/// asks for no keys on the way past; short enough that a track the listener
+/// stays on has its successor in hand before they think of skipping it.
+const PRELOAD_AFTER_MS: u32 = 1_500;
 
 /// Warms up the track after `uri`, so a skip does not start from nothing.
 ///
@@ -1739,15 +2045,31 @@ const PRELOAD_AFTER_MS: u32 = 5_000;
 fn preload_after(player: &Player, uri: &str) {
     let next = {
         let Ok(queue) = QUEUE.lock() else { return };
-        let Some(position) = queue.iter().position(|item| item == uri) else {
+        let Some(position) = queue_position(&queue, uri) else {
             return;
         };
+        QUEUE_AT.store(position, Ordering::SeqCst);
         queue.get(position + 1).cloned()
     };
     let Some(next) = next else { return };
     if let Ok(parsed) = SpotifyUri::from_uri(&next) {
         player.preload(parsed);
     }
+}
+
+/// Where `uri` is in `queue`, read from where the queue was last known to be.
+///
+/// A track can be in a queue more than once, and the first time it appears is
+/// not necessarily the one playing: taking it was preloading the successor of
+/// an earlier copy. The copy at or after the last known place is the one a
+/// listener moving forward has reached; one before it, the one moved back to.
+fn queue_position(queue: &[String], uri: &str) -> Option<usize> {
+    let from = QUEUE_AT.load(Ordering::SeqCst).min(queue.len());
+    queue[from..]
+        .iter()
+        .position(|item| item == uri)
+        .map(|offset| from + offset)
+        .or_else(|| queue[..from].iter().rposition(|item| item == uri))
 }
 
 pub fn current_context() -> String {
@@ -1782,6 +2104,7 @@ pub fn load_queue(
     }
     if let Ok(mut stored) = QUEUE.lock() {
         *stored = uris.clone();
+        QUEUE_AT.store(index as usize, Ordering::SeqCst);
     }
 
     // Offline there is no Connect device to hand a queue to, so there is no
@@ -2124,7 +2447,28 @@ pub fn seek(position_ms: u32) -> EngineResult<()> {
     if player_only() {
         return with_bundle(|e| e.player.seek(position_ms));
     }
-    with_bundle(|e| e.spirc()?.set_position_ms(position_ms))?.map_err(|e| format!("seek failed: {e}"))
+    // The player first, as for play and pause, and the Connect task told
+    // afterwards that it has been done.
+    //
+    // Through the task alone, a seek waited for whatever the task was busy
+    // with — a state update on a slow line, most often — and the listener
+    // dragged the bar, let go, and went on hearing the old place. Spirc is
+    // told with `player_seeked` rather than `set_position_ms` so it updates
+    // the account without seeking a second time, which would throw away the
+    // audio just fetched for the new place. When a load or a skip is still
+    // waiting in the task, the player is not on the track this seek is meant
+    // for, and the task is left to do the seek itself once it gets there.
+    with_bundle(|e| {
+        let spirc = e.spirc()?;
+        match spirc.direct_seek_ticket() {
+            Some(ticket) => {
+                e.player.seek(position_ms);
+                spirc.player_seeked(position_ms, ticket)
+            }
+            None => spirc.set_position_ms(position_ms),
+        }
+    })?
+    .map_err(|e| format!("seek failed: {e}"))
 }
 
 // Skipping is a Spirc command like the rest, and it was the one left out of
@@ -2305,6 +2649,7 @@ pub fn set_queue_order(uris: Vec<String>, index: u32) -> EngineResult<()> {
 
     if let Ok(mut stored) = QUEUE.lock() {
         *stored = uris;
+        QUEUE_AT.store(at, Ordering::SeqCst);
     }
 
     with_bundle(|e| e.spirc()?.set_queue_tracks(prev, next))?
@@ -2388,7 +2733,7 @@ pub fn shutdown() {
     if let Some(engine) = taken {
         // Nothing may report against a bundle from here on, and the pump is
         // about to go with the sender.
-        GENERATION.fetch_add(1, Ordering::SeqCst);
+        GENERATION.store(ISSUED.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
         if let Some(bundle) = engine.bundle {
             // Told to the account before the socket goes: a device that
             // vanishes without disconnecting stays in the user's list until it

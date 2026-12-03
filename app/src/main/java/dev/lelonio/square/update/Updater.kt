@@ -167,6 +167,7 @@ class Updater(context: Context) {
      * this one asks to be trusted.
      */
     fun install(update: State.Available) {
+        lastOffered = update
         if (!canInstall()) {
             _state.value = State.Failed(REASON_PERMISSION)
             return
@@ -299,10 +300,45 @@ class Updater(context: Context) {
         _state.value = State.Idle
     }
 
+    private val _confirm = kotlinx.coroutines.flow.MutableStateFlow<Intent?>(null)
+
+    /**
+     * The installer's confirmation, waiting for the app's window to show it.
+     *
+     * Only a window in front may start it: started from the installer's
+     * broadcast it was dropped as a start from the background (#229).
+     */
+    val confirm: kotlinx.coroutines.flow.StateFlow<Intent?> = _confirm
+
+    fun askToConfirm(intent: Intent) {
+        _confirm.value = intent
+    }
+
+    /** Called once the window has started [confirm]. */
+    fun confirmShown() {
+        _confirm.value = null
+    }
+
+    /** What was last sent to the installer, to offer again if it did not go in. */
+    private var lastOffered: State.Available? = null
+
+    /**
+     * The installer did not install it: its dialog cancelled, or the install
+     * refused.
+     *
+     * Offered again rather than left at [State.Installing]. Nothing else moves
+     * the state on from there, so a dialog cancelled by mistake hid the update
+     * until the next release came out (#151).
+     */
+    fun installAbandoned() {
+        if (_state.value !is State.Installing) return
+        _state.value = lastOffered ?: State.Idle
+    }
+
     companion object {
         private const val TAG = "Updater"
 
-        const val REPO = "Lelonio/Square"
+        const val REPO = "iyuji9041-ops/Zaswix-beats"
 
         /** Told apart from a network failure so the UI can offer the way out. */
         const val REASON_PERMISSION = "permission"
@@ -313,16 +349,50 @@ class Updater(context: Context) {
          * String comparison would put 1.10.0 before 1.9.0, which is exactly the
          * release where a self-updater stops offering updates and nobody
          * notices for a month.
+         *
+         * A pre-release comes before the release it leads to: 2.11.0-beta1 is
+         * older than 2.11.0, and beta2 is newer than beta1. Read as numbers
+         * alone, "0-beta1" was 0, so a beta and its release were the same
+         * version and nobody on the beta was offered the release.
          */
         fun isNewer(candidate: String, installed: String): Boolean {
-            val a = candidate.split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
-            val b = installed.split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
-            for (i in 0 until maxOf(a.size, b.size)) {
-                val left = a.getOrElse(i) { 0 }
-                val right = b.getOrElse(i) { 0 }
+            val (coreA, preA) = splitVersion(candidate)
+            val (coreB, preB) = splitVersion(installed)
+            for (i in 0 until maxOf(coreA.size, coreB.size)) {
+                val left = coreA.getOrElse(i) { 0 }
+                val right = coreB.getOrElse(i) { 0 }
                 if (left != right) return left > right
             }
-            return false
+            return when {
+                preA == null -> preB != null
+                preB == null -> false
+                else -> comparePre(preA, preB) > 0
+            }
+        }
+
+        /** "2.11.0-beta1" as [2, 11, 0] and "beta1"; a release has no second half. */
+        private fun splitVersion(version: String): Pair<List<Int>, String?> {
+            val clean = version.trim().removePrefix("v")
+            val dash = clean.indexOf('-')
+            val core = if (dash < 0) clean else clean.substring(0, dash)
+            val pre = if (dash < 0) null else clean.substring(dash + 1).ifBlank { null }
+            return core.split('.').map { it.takeWhile(Char::isDigit).toIntOrNull() ?: 0 } to pre
+        }
+
+        /** "beta2" after "beta1", "beta10" after "beta9", "rc1" after "beta3". */
+        private fun comparePre(a: String, b: String): Int {
+            val split = Regex("(\\d+)|(\\D+)")
+            val pa = split.findAll(a.lowercase()).map { it.value }.toList()
+            val pb = split.findAll(b.lowercase()).map { it.value }.toList()
+            for (i in 0 until maxOf(pa.size, pb.size)) {
+                val x = pa.getOrNull(i) ?: return -1
+                val y = pb.getOrNull(i) ?: return 1
+                val nx = x.toIntOrNull()
+                val ny = y.toIntOrNull()
+                val c = if (nx != null && ny != null) nx.compareTo(ny) else x.compareTo(y)
+                if (c != 0) return c
+            }
+            return 0
         }
     }
 }

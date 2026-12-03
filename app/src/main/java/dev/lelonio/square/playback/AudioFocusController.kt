@@ -23,6 +23,8 @@ class AudioFocusController(
     private val onPause: () -> Unit,
     private val onResume: () -> Unit,
     private val onDuck: (ducked: Boolean) -> Unit,
+    /** Whether to stop for another app taking the sound for good; see PreferencesStore. */
+    private val pauseOnLoss: () -> Boolean = { true },
 ) {
 
     private val appContext = context.applicationContext
@@ -40,9 +42,12 @@ class AudioFocusController(
                 .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                 .build(),
         )
-        // Duck rather than pause for notifications: pausing for a two-second
-        // chime is more disruptive than briefly dropping the volume.
-        .setWillPauseWhenDucked(false)
+        // Told rather than ducked. The app still ducks rather than pauses for
+        // a notification (onDuck, not onPause, on CAN_DUCK), but does it
+        // itself: the reverb is an auxiliary effect on the output mix, which
+        // the system's own ducking does not reach, so a song ducked by the
+        // system came back as mostly room. Ducking here lowers both.
+        .setWillPauseWhenDucked(true)
         .setOnAudioFocusChangeListener(::onFocusChange)
         .build()
 
@@ -51,8 +56,38 @@ class AudioFocusController(
             if (intent?.action != AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
             // A deliberate disconnect: do not resume when focus comes back.
             pausedByFocusLoss = false
+            android.util.Log.i("SquareFocus", "headphones gone: paused")
+            noisyAt = System.currentTimeMillis()
             onPause()
         }
+    }
+
+    /** When the headphones last went, for [headphonesBack]; 0 when not waiting. */
+    private var noisyAt = 0L
+
+    /**
+     * Headphones that come back a moment after they went play on. Bluetooth
+     * earphones drop off for a few seconds now and then, more with the screen
+     * off and the phone in a pocket, and the music stayed paused on their
+     * return, as if the listener had taken them off.
+     */
+    private val headphonesBack = object : android.media.AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(added: Array<out android.media.AudioDeviceInfo>) {
+            val at = noisyAt
+            if (at == 0L || !holdsFocus) return
+            if (System.currentTimeMillis() - at > HEADPHONES_BACK_MS) {
+                noisyAt = 0L
+                return
+            }
+            if (added.none { it.isSink && it.type in HEADPHONES }) return
+            noisyAt = 0L
+            android.util.Log.i("SquareFocus", "headphones back: playing on")
+            onResume()
+        }
+    }
+
+    init {
+        audioManager.registerAudioDeviceCallback(headphonesBack, android.os.Handler(android.os.Looper.getMainLooper()))
     }
 
     /**
@@ -79,6 +114,7 @@ class AudioFocusController(
         audioManager.abandonAudioFocusRequest(request)
         holdsFocus = false
         pausedByFocusLoss = false
+        noisyAt = 0L
         unregisterNoisyReceiver()
     }
 
@@ -95,13 +131,20 @@ class AudioFocusController(
             // Someone took the output for good — a different player started.
             // Give up focus entirely rather than waiting for a return.
             AudioManager.AUDIOFOCUS_LOSS -> {
+                // Unless the listener has said not to. The focus is gone either
+                // way, so it is let go of; the next play asks for it again.
+                if (pauseOnLoss()) {
+                    onPause()
+                } else {
+                    android.util.Log.i("SquareFocus", "focus lost for good, playing on as asked")
+                }
                 pausedByFocusLoss = false
-                onPause()
                 abandonFocus()
             }
 
             // A call, or another app that will hand focus back.
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                android.util.Log.i("SquareFocus", "focus lost for a while: paused")
                 pausedByFocusLoss = true
                 onPause()
             }
@@ -128,5 +171,22 @@ class AudioFocusController(
     }
 
     /** Call from the service's onDestroy. */
-    fun release() = abandonFocus()
+    fun release() {
+        abandonFocus()
+        audioManager.unregisterAudioDeviceCallback(headphonesBack)
+    }
+
+    private companion object {
+        /** How soon headphones must come back for the music to play on; see [headphonesBack]. */
+        const val HEADPHONES_BACK_MS = 20_000L
+
+        val HEADPHONES = setOf(
+            android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            android.media.AudioDeviceInfo.TYPE_BLE_HEADSET,
+            android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER,
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            android.media.AudioDeviceInfo.TYPE_USB_HEADSET,
+        )
+    }
 }

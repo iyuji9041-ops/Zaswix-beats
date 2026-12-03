@@ -34,6 +34,28 @@ class SquareApplication : Application(), ImageLoaderFactory {
         super.onCreate()
         // First, so a crash anywhere below is written down; see Report.
         dev.lelonio.square.diagnostics.Report.install(this)
+        // Dev builds only: the glass's switches from adb, e.g.
+        //   adb shell am broadcast -a dev.lelonio.square.GLASS --ez frost false
+        if (BuildConfig.GLASS_FLAGS) {
+            androidx.core.content.ContextCompat.registerReceiver(
+                this,
+                object : android.content.BroadcastReceiver() {
+                    override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+                        if (intent.hasExtra("frost")) glass.setFrost(intent.getBooleanExtra("frost", true))
+                        if (intent.hasExtra("ios27")) glass.setIos27(intent.getBooleanExtra("ios27", true))
+                        // As a GPU that refuses the library's shader leaves it,
+                        // until the app is started again.
+                        if (intent.hasExtra("upstream") && !intent.getBooleanExtra("upstream", true)) {
+                            dev.lelonio.square.ui.glass.morph.LiquidGlassRenderer.unavailable(
+                                IllegalStateException("switched off from adb"),
+                            )
+                        }
+                    }
+                },
+                android.content.IntentFilter("dev.lelonio.square.GLASS"),
+                androidx.core.content.ContextCompat.RECEIVER_EXPORTED,
+            )
+        }
         // Temporary, dev builds only; see WidevineProbe.
         // YouTube's language and country, before anything asks it for a page.
         language.applyToYouTube()
@@ -70,10 +92,12 @@ class SquareApplication : Application(), ImageLoaderFactory {
         // that opens on Spotify's and changes it a second later.
         dev.lelonio.square.data.AppleCatalog.attach(this)
         dev.lelonio.square.data.LocalFileBindings.attach(this)
+        dev.lelonio.square.data.PlaylistCovers.attach(this)
         dev.lelonio.square.backend.lyrics.LyricsLibrary.attach(
             this,
             spicyKey = { preferences.spicyLyricsKey.value },
             preferred = { preferences.preferredLyricsSource.value },
+            lyricsFolder = { preferences.lyricsFolder.value },
         )
 
         // Two things feed the offline state, and one thing reads it out to the
@@ -208,6 +232,11 @@ class SquareApplication : Application(), ImageLoaderFactory {
     /** Track lists from Spotify's own gateway; see [dev.lelonio.square.data.Gateway]. */
     val gateway: dev.lelonio.square.data.Gateway by lazy {
         dev.lelonio.square.data.Gateway(pathfinderKeys)
+    }
+
+    /** The account's library, gateway first; see [dev.lelonio.square.data.SpotifyLibrary]. */
+    val spotifyLibrary: dev.lelonio.square.data.SpotifyLibrary by lazy {
+        dev.lelonio.square.data.SpotifyLibrary(gateway) { api }
     }
 
     /** Which stretcher works out speed and pitch. */

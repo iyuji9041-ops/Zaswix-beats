@@ -168,6 +168,27 @@ object NativeBridge {
      */
     val spircLost: Boolean get() = nativeSpircLost()
 
+    /** Whether the player is still putting audio out, session or not. */
+    val isSounding: Boolean get() = nativeIsSounding()
+
+    /** The bitrate, in kbit/s, of the song librespot plays now; 0 before the first. */
+    val playingKbps: Int get() = runCatching { nativePlayingKbps() }.getOrDefault(0)
+
+    /** The format of the song librespot plays ("OGG", or a file's own: "AAC", "MP3"...). */
+    val playingCodec: String get() = runCatching { nativePlayingCodec() }.getOrNull().orEmpty()
+
+    /**
+     * Keeps the engine's Connect device out of the account's device lists:
+     * with Soloist chosen, the phone is Soloist's device there, once. Takes
+     * effect with the next state the engine sends.
+     */
+    /** Any spclient request as the engine's session, for a probe: the body, or an exception. Blocking. */
+    fun spclient(method: String, path: String, body: String = ""): String = nativeSpclient(method, path, body)
+
+    fun setConnectHidden(hidden: Boolean) {
+        runCatching { nativeSetConnectHidden(hidden) }
+    }
+
     /**
      * Rebuilds the player with a new bitrate and crossfade.
      *
@@ -178,6 +199,20 @@ object NativeBridge {
      * caller's to put back. Blocking.
      */
     fun setQuality(bitrateKbps: Int, crossfadeMs: Int) = nativeSetQuality(bitrateKbps, crossfadeMs)
+
+    /**
+     * Loudness normalisation on or off, and how many decibels over Spotify's
+     * target songs are brought to: what the next player is built with, so a
+     * change while one runs needs [setQuality] after it.
+     */
+    fun setNormalisation(on: Boolean, pregainDb: Float) = nativeSetNormalisation(on, pregainDb)
+
+    /**
+     * Whether the song playing goes on after the account's playback leaves
+     * this device, neither stopped nor moved on, for a handover to Soloist to
+     * dissolve into: the app fades it out and pauses it.
+     */
+    fun setKeepSounding(on: Boolean) = runCatching { nativeSetKeepSounding(on) }.getOrDefault(Unit)
 
     /**
      * Changes the quality asked for from the next track on.
@@ -426,6 +461,33 @@ object NativeBridge {
     /** The account's own playlists, as raw JSON from the access point. */
     fun rootlist(): String = nativeRootlist()
 
+    /**
+     * Puts a playlist in the account's library or takes it out, as a change to
+     * the rootlist. Blocking; throws when the access point refuses.
+     */
+    fun setInRootlist(uri: String, keep: Boolean) = nativeSetInRootlist(uri, keep)
+
+    /** A playlist's name and description, through the playlist service. Blocking. */
+    fun setPlaylistDetails(uri: String, name: String, description: String) =
+        nativeSetPlaylistDetails(uri, name, description)
+
+    /** Whether a playlist in the library is public: true, false, or null when its entry does not say. Blocking. */
+    fun playlistPublic(uri: String): Boolean? = when (nativePlaylistPublic(uri)) {
+        "true" -> true
+        "false" -> false
+        else -> null
+    }
+
+    /** Makes a playlist in the library public or not. Blocking. */
+    fun setPlaylistPublic(uri: String, public: Boolean) = nativeSetPlaylistPublic(uri, public)
+
+    /** Sets the picture uploaded as [uploadToken] on a playlist. Blocking. */
+    fun setPlaylistCover(uri: String, uploadToken: String) = nativeSetPlaylistCover(uri, uploadToken)
+
+    /** A new playlist, at the top of the library; its URI. Blocking. */
+    fun createPlaylist(name: String, description: String, public: Boolean): String =
+        nativeCreatePlaylist(name, description, public)
+
     /** JSON array of track URIs contained in a playlist, album or collection. */
     fun contextTracks(contextUri: String): String = nativeContextTracks(contextUri)
 
@@ -465,6 +527,25 @@ object NativeBridge {
      */
     fun playlistCover(uri: String): String = nativePlaylistCover(uri)
 
+    /** A playlist's Spotify Mix, as `{mixed, transitions}`, or null; see catalog.rs. */
+    fun playlistMix(uri: String): String? =
+        runCatching { nativePlaylistMix(uri) }.getOrNull()?.takeIf { it != "null" }
+
+    /** Tempo and key of many tracks, as a JSON object keyed by URI; see catalog.rs. */
+    fun tracksAudioAttributes(urisJson: String): String? =
+        runCatching { nativeTracksAudioAttributes(urisJson) }
+            .onFailure { android.util.Log.w("SquareMix", "tempo and key unavailable: ${it.message}") }
+            .getOrNull()
+
+    /** What the automatic transitions of a few tracks are worked out from, keyed by URI; see catalog.rs. */
+    fun tracksMixAnalysis(urisJson: String): String? =
+        runCatching { nativeTracksMixAnalysis(urisJson) }
+            .onFailure { android.util.Log.w("SquareMix", "mix analysis unavailable: ${it.message}") }
+            .getOrNull()
+
+    /** The transition into the next song, `{from, outMs, fadeMs, to, inMs}`, or "" for none. */
+    fun setMixPlan(json: String) = runCatching { nativeSetMixPlan(json) }
+
     /**
      * A playlist's title, for one arriving by link rather than from the account.
      */
@@ -477,6 +558,18 @@ object NativeBridge {
 
     private external fun nativeFriendActivity(): String
     private external fun nativePlaylistCover(uri: String): String
+
+    private external fun nativePlaylistMix(uri: String): String
+
+
+    private external fun nativeTracksAudioAttributes(uris: String): String
+
+
+
+    private external fun nativeTracksMixAnalysis(uris: String): String
+
+
+    private external fun nativeSetMixPlan(json: String)
     private external fun nativePlaylistName(uri: String): String
     private external fun nativePlaylistMine(uri: String): String
     private external fun nativeInitContext(context: android.content.Context)
@@ -514,7 +607,14 @@ object NativeBridge {
     private external fun nativeVolume(): Int
     private external fun nativeIsConnected(): Boolean
     private external fun nativeSpircLost(): Boolean
+    private external fun nativeIsSounding(): Boolean
+    private external fun nativePlayingKbps(): Int
+    private external fun nativePlayingCodec(): String?
+    private external fun nativeSetConnectHidden(hidden: Boolean)
+    private external fun nativeSpclient(method: String, path: String, body: String): String
     private external fun nativeSetQuality(bitrateKbps: Int, crossfadeMs: Int)
+    private external fun nativeSetNormalisation(on: Boolean, pregainDb: Float)
+    private external fun nativeSetKeepSounding(on: Boolean)
 
     private external fun nativeSetBitrate(bitrateKbps: Int)
     private external fun nativeSetTrimSilence(enabled: Boolean)
@@ -584,6 +684,14 @@ object NativeBridge {
     fun setOfflineOnly(only: Boolean) = nativeSetOfflineOnly(only)
 
     /**
+     * Whether the phone has a network carrying anything.
+     *
+     * A handshake under way is given up on when it goes, so the engine starts
+     * on the downloads instead of waiting on a link with no signal.
+     */
+    fun setNetworkGone(gone: Boolean) = nativeSetNetworkGone(gone)
+
+    /**
      * Where downloaded tracks are kept.
      *
      * Call before downloading anything, and again if the listener moves the
@@ -630,6 +738,12 @@ object NativeBridge {
     private external fun nativeUsername(): String
     private external fun nativeCollectionUri(): String
     private external fun nativeRootlist(): String
+    private external fun nativeSetInRootlist(uri: String, keep: Boolean)
+    private external fun nativeSetPlaylistDetails(uri: String, name: String, description: String)
+    private external fun nativeCreatePlaylist(name: String, description: String, public: Boolean): String
+    private external fun nativePlaylistPublic(uri: String): String
+    private external fun nativeSetPlaylistCover(uri: String, token: String)
+    private external fun nativeSetPlaylistPublic(uri: String, public: Boolean)
     private external fun nativeContextTracks(contextUri: String): String
     private external fun nativeTracksMetadata(urisJson: String): String
     private external fun nativeLyrics(trackUri: String): String
@@ -637,6 +751,7 @@ object NativeBridge {
     private external fun nativeCanvas(trackUri: String): String
     private external fun nativeIsOffline(): Boolean
     private external fun nativeSetOfflineOnly(only: Boolean)
+    private external fun nativeSetNetworkGone(gone: Boolean)
     private external fun nativeSetDownloadRoot(path: String)
     private external fun nativeDownloadTrack(trackUri: String, bitrateKbps: Int): String
     private external fun nativeDownloadState(trackUri: String): String

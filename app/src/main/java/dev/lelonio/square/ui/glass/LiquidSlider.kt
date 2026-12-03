@@ -10,6 +10,7 @@
 
 package dev.lelonio.square.ui.glass
 
+import dev.lelonio.square.ui.glass.morph.liquidGlassIndicator
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -19,13 +20,14 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -40,6 +42,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastRoundToInt
@@ -70,10 +73,23 @@ fun LiquidSlider(
     // current cover, so the colours are parameters with the upstream values as
     // defaults.
     accentColor: Color = Color(0xFF0091FF),
-    trackColor: Color = Color(0xFF787880).copy(0.36f)
+    trackColor: Color = Color(0xFF787880).copy(0.36f),
+    // LOCAL CHANGE: told once, when the finger lifts. For a slider whose every
+    // value is expensive to apply — a seek — and that wants only the last one.
+    onValueChangeFinished: () -> Unit = {},
+    // LOCAL CHANGE: upstream's thumb is a 40 by 24 capsule. Equal sides make it
+    // a circle, which is what the playback position wants.
+    thumbSize: DpSize = DpSize(40f.dp, 24f.dp),
+    // LOCAL CHANGE: the thumb's scale at rest and while held, upstream's as
+    // defaults. A thumb meant to sit small is drawn at its held size and scaled
+    // down, rather than drawn small: the lens is sized in dp, and a lens near
+    // half the pane it sits in is what hangs the refraction shader.
+    thumbRestScale: Float = 1f,
+    thumbPressedScale: Float = 1.5f,
 ) {
 
     val trackBackdrop = rememberLayerBackdrop()
+    val dispersion = LocalGlassEffectConfig.current.chromaticAberration
 
     BoxWithConstraints(
         modifier.fillMaxWidth(),
@@ -82,6 +98,20 @@ fun LiquidSlider(
         val trackWidth = constraints.maxWidth
 
         val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
+        // LOCAL CHANGE: read through this, never the parameter. The animation
+        // and the gesture handler below are made once and outlive the
+        // composition that made them, so the callback they closed over was the
+        // first one — and that one had closed over whatever the caller knew
+        // then. The effects panel builds speed and pitch as a pair, so moving
+        // one sent the other as it was when the panel opened, and a pitch set
+        // a moment ago sprang back to a value nobody had chosen.
+        val latestOnValueChange by rememberUpdatedState(onValueChange)
+        val latestOnFinished by rememberUpdatedState(onValueChangeFinished)
+        // LOCAL CHANGE: the value too, for the same reason. The effect below
+        // is started once, and it went on reading the first lambda it was
+        // given: a progress bar whose song turned into its video kept drawing
+        // the thumb against the song's length, well past where the video was.
+        val latestValue by rememberUpdatedState(value)
         val animationScope = rememberCoroutineScope()
         var didDrag by remember { mutableStateOf(false) }
         val dampedDragAnimation = remember(animationScope) {
@@ -90,12 +120,13 @@ fun LiquidSlider(
                 initialValue = value(),
                 valueRange = valueRange,
                 visibilityThreshold = visibilityThreshold,
-                initialScale = 1f,
-                pressedScale = 1.5f,
+                initialScale = thumbRestScale,
+                pressedScale = thumbPressedScale,
                 onDragStarted = {},
                 onDragStopped = {
                     if (didDrag) {
-                        onValueChange(targetValue)
+                        didDrag = false
+                        latestOnValueChange(targetValue)
                     }
                 },
                 onDrag = { _, dragAmount ->
@@ -103,7 +134,7 @@ fun LiquidSlider(
                         didDrag = dragAmount.x != 0f
                     }
                     val delta = (valueRange.endInclusive - valueRange.start) * (dragAmount.x / trackWidth)
-                    onValueChange(
+                    latestOnValueChange(
                         if (isLtr) (targetValue + delta).coerceIn(valueRange)
                         else (targetValue - delta).coerceIn(valueRange)
                     )
@@ -111,7 +142,7 @@ fun LiquidSlider(
             )
         }
         LaunchedEffect(dampedDragAnimation) {
-            snapshotFlow { value() }
+            snapshotFlow { latestValue() }
                 .collectLatest { value ->
                     if (dampedDragAnimation.targetValue != value) {
                         dampedDragAnimation.updateValue(value)
@@ -157,7 +188,7 @@ fun LiquidSlider(
                             else valueRange.endInclusive - delta)
                                 .coerceIn(valueRange)
                         dampedDragAnimation.updateValue(target)
-                        onValueChange(target)
+                        latestOnValueChange(target)
                     }
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -181,6 +212,7 @@ fun LiquidSlider(
                             // and lensed after the finger is gone reads as the
                             // control being stuck mid-drag.
                             dampedDragAnimation.release()
+                            latestOnFinished()
                         }
                     }
                 }
@@ -202,7 +234,8 @@ fun LiquidSlider(
                                 else valueRange.endInclusive - delta)
                                     .coerceIn(valueRange)
                             dampedDragAnimation.animateToValue(targetValue)
-                            onValueChange(targetValue)
+                            latestOnValueChange(targetValue)
+                            latestOnFinished()
                         }
                     }
                     .height(6f.dp)
@@ -247,15 +280,26 @@ fun LiquidSlider(
                     shape = { ContinuousCapsule() },
                     effects = {
                         val progress = dampedDragAnimation.pressProgress
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            // LOCAL CHANGE: liquid_glass_widgets' indicator
+                            // glass, coming in with the press; see
+                            // liquidGlassIndicator.
+                            liquidGlassIndicator(progress)
+                        } else {
                         blur(8f.dp.toPx() * (1f - progress))
                         lens(
                             10f.dp.toPx() * progress,
                             14f.dp.toPx() * progress,
-                            chromaticAberration = true
+                            // LOCAL CHANGE: follows the colour-splitting
+                            // switch, as every other pane does (#147).
+                            chromaticAberration = dispersion
                         )
+                        }
                     },
                     highlight = {
                         val progress = dampedDragAnimation.pressProgress
+                        // Upstream's glass lights its own edge.
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) return@drawBackdrop null
                         Highlight.Ambient.copy(
                             width = Highlight.Ambient.width / 1.5f,
                             blurRadius = Highlight.Ambient.blurRadius / 1.5f,
@@ -270,6 +314,7 @@ fun LiquidSlider(
                     },
                     innerShadow = {
                         val progress = dampedDragAnimation.pressProgress
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) return@drawBackdrop null
                         InnerShadow(
                             radius = 4f.dp * progress,
                             alpha = progress
@@ -284,10 +329,19 @@ fun LiquidSlider(
                     },
                     onDrawSurface = {
                         val progress = dampedDragAnimation.pressProgress
-                        drawRect(Color.White.copy(alpha = 1f - progress))
+                        // Upstream's resting thumb fades over the first 0.15
+                        // of the press, as its glass comes in.
+                        val resting = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            dev.lelonio.square.ui.glass.morph.indicatorRestingAlpha(progress)
+                        } else {
+                            1f - progress
+                        }
+                        drawRect(Color.White.copy(alpha = resting))
                     }
                 )
-                .size(40f.dp, 24f.dp)
+                // Required rather than asked for: a thumb taller than the
+                // slider it sits on keeps its size and overhangs the track.
+                .requiredSize(thumbSize)
         )
     }
 }

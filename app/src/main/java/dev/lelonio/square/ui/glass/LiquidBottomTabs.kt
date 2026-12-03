@@ -10,6 +10,7 @@
 
 package dev.lelonio.square.ui.glass
 
+import dev.lelonio.square.ui.glass.morph.liquidGlassIndicator
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.spring
@@ -125,7 +126,12 @@ fun LiquidBottomTabs(
     val isLightTheme = !isSystemInDarkTheme()
 
     val tabsBackdrop = rememberLayerBackdrop()
-    val surfaceBackdrop = LocalLiquidBottomTabsSurfaceBackdrop.current
+    // The bar's own glass, as the slot shows it at rest: upstream's resting
+    // pill is a 10 % tint laid over the bar, which goes on under it. The
+    // folding bar records its shell for this; a group drawing its own records
+    // it here.
+    val ownSurface = if (drawContainer) rememberLayerBackdrop() else null
+    val surfaceBackdrop = LocalLiquidBottomTabsSurfaceBackdrop.current ?: ownSurface
 
     // LOCAL CHANGE: the width is read where it is used, not in composition.
     //
@@ -179,17 +185,14 @@ fun LiquidBottomTabs(
                 onDragStarted = {},
                 onDragStopped = {
                     val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
-                    // LOCAL CHANGE: report a press that lands on the tab that is
-                    // already selected.
+                    // LOCAL CHANGE: the release itself is the selection, and it
+                    // is reported even on the tab that is already selected.
                     //
-                    // Selection is reported by watching `currentIndex` change,
-                    // so releasing on the current tab reported nothing at all.
                     // On a screen that is not a tab — a playlist, the settings,
                     // search — the bar still shows one of them as selected, and
-                    // that is exactly the tab you press to get back to it. The
-                    // press animated and then did nothing.
-                    if (targetIndex == currentIndex) onTabSelected(targetIndex)
+                    // that is exactly the tab you press to get back to it.
                     currentIndex = targetIndex
+                    onTabSelected(targetIndex)
                     animateToValue(targetIndex.toFloat())
                     animationScope.launch {
                         offsetAnimation.animateTo(
@@ -215,12 +218,20 @@ fun LiquidBottomTabs(
                     currentIndex = index
                 }
         }
+        // LOCAL CHANGE: only the hand selects a tab; a change from outside
+        // only moves the indicator.
+        //
+        // Upstream reported every change of `currentIndex`, and the caller's own
+        // index is one of those changes. Tapping two tabs quickly sent the
+        // navigation to A and then B; A arrived, the bar reported A again, B
+        // arrived, the bar reported B again, and the two echoes chased each
+        // other for ever: an endless swing of the indicator and a bar that had
+        // to be force-closed. A drag or press reports itself in onDragStopped.
         LaunchedEffect(dampedDragAnimation) {
             snapshotFlow { currentIndex }
                 .drop(1)
                 .collectLatest { index ->
                     dampedDragAnimation.animateToValue(index.toFloat())
-                    onTabSelected(index)
                 }
         }
 
@@ -237,29 +248,49 @@ fun LiquidBottomTabs(
             )
         }
 
+        // LOCAL CHANGE: the shell is made of the app's glass, like every
+        // other pane. Drawn on its own, under the tabs rather than with them,
+        // and recorded, so the slot can show the glass under it at rest
+        // without a second copy of the icons; see ownSurface.
+        if (ownSurface != null) {
+            Box(
+                Modifier
+                    .graphicsLayer {
+                        translationX = panelOffset
+                    }
+                    .layerBackdrop(ownSurface)
+                    .liquidGlass(
+                        config = LocalGlassEffectConfig.current,
+                        shape = ContinuousCapsule(),
+                        // Follows the setting like everything else; the shell of a
+                        // panel switcher is not a different material from the bar.
+                        blurRadiusDp = LocalGlassEffectConfig.current.blurRadius,
+                        ownBackdrop = backdrop,
+                        layerBlock = {
+                            val progress = dampedDragAnimation.pressProgress
+                            val scale = lerp(1f, 1f + 16f.dp.toPx() / size.width, progress)
+                            scaleX = scale
+                            scaleY = scale
+                        },
+                    )
+                    .height(height)
+                    .fillMaxWidth(),
+            )
+        }
         Row(
             Modifier
                 .graphicsLayer {
                     translationX = panelOffset
-                }
-                // LOCAL CHANGE: the shell is made of the app's glass, like every
-                // other pane. The puck below keeps its own recipe on purpose —
-                // what it does is press-driven, a bend and a rim that only exist
-                // while a finger is on it, which is not a material.
-                .then(if (drawContainer) Modifier.liquidGlass(
-                    config = LocalGlassEffectConfig.current,
-                    shape = ContinuousCapsule(),
-                    // Follows the setting like everything else; the shell of a
-                    // panel switcher is not a different material from the bar.
-                    blurRadiusDp = LocalGlassEffectConfig.current.blurRadius,
-                    ownBackdrop = backdrop,
-                    layerBlock = {
+                    // Grown with its shell, as it was when the shell was drawn
+                    // on it: grown alone, the shell stood out past both ends of
+                    // the row under a finger (#170).
+                    if (ownSurface != null) {
                         val progress = dampedDragAnimation.pressProgress
                         val scale = lerp(1f, 1f + 16f.dp.toPx() / size.width, progress)
                         scaleX = scale
                         scaleY = scale
-                    },
-                ) else Modifier)
+                    }
+                }
                 // Clip the row's rectangular touch glow, not its selector siblings.
                 .clip(ContinuousCapsule())
                 .then(interactiveHighlight.modifier)
@@ -336,12 +367,14 @@ fun LiquidBottomTabs(
                 child.placeRelative((width - expandedWidth) / 2, (height - expandedHeight) / 2)
             }
         }
+        val dispersion = LocalGlassEffectConfig.current.chromaticAberration
         val slotLens: BackdropEffectScope.() -> Unit = {
             val progress = dampedDragAnimation.pressProgress
             lens(
                 10f.dp.toPx() * progress,
                 14f.dp.toPx() * progress,
-                chromaticAberration = true
+                // LOCAL CHANGE: follows the colour-splitting switch (#133).
+                chromaticAberration = dispersion
             )
         }
 
@@ -358,7 +391,10 @@ fun LiquidBottomTabs(
                     // it until progress reaches exactly zero stacked two films
                     // on release, then removed one abruptly: a white flash.
                     with(backdrop) { drawBackdrop(density, coordinates, layerBlock) }
-                    val progress = dampedDragAnimation.pressProgress.coerceIn(0f, 1f)
+                    // The bar's glass, whole: at rest the slot is the bar
+                    // with upstream's tint on it, and pressed the lens bends
+                    // the bar as upstream's does.
+                    val progress = if (surfaceBackdrop != null) 1f else 0f
                     if (surfaceBackdrop != null && progress > 0f) {
                         surfacePaint.alpha = progress
                         val canvas = drawContext.canvas
@@ -386,12 +422,29 @@ fun LiquidBottomTabs(
                     backdrop = pressedBackdrop,
                     shape = { ContinuousCapsule() },
                     effects = {
-                        vibrancy()
-                        blur(8f.dp.toPx() * (1f - dampedDragAnimation.pressProgress.coerceIn(0f, 1f)))
-                        slotLens()
+                        // At rest the slot is frosted like the bar under it:
+                        // upstream's resting pill sits on the bar's glass and
+                        // lets it show through, where this slot draws the
+                        // page itself, and drawn clear it let the page
+                        // straight through the bar. The frost lifts as it is
+                        // pressed, down to upstream's clear lens.
+                        // Over the bar's own glass there is nothing to add at
+                        // rest: upstream's innerBlur is 0.
+                        if (surfaceBackdrop == null) {
+                            vibrancy()
+                            blur(8f.dp.toPx() * (1f - dampedDragAnimation.pressProgress.coerceIn(0f, 1f)))
+                        }
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            // LOCAL CHANGE: liquid_glass_widgets' indicator
+                            // glass, coming in with the press.
+                            liquidGlassIndicator(dampedDragAnimation.pressProgress)
+                        } else {
+                            slotLens()
+                        }
                     },
                     highlight = {
                         val progress = dampedDragAnimation.pressProgress
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) return@drawBackdrop null
                         Highlight.Default.copy(alpha = progress)
                     },
                     shadow = {
@@ -400,6 +453,7 @@ fun LiquidBottomTabs(
                     },
                     innerShadow = {
                         val progress = dampedDragAnimation.pressProgress
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) return@drawBackdrop null
                         InnerShadow(
                             radius = 8f.dp * progress,
                             alpha = progress
@@ -407,11 +461,19 @@ fun LiquidBottomTabs(
                     },
                     onDrawSurface = {
                         val progress = dampedDragAnimation.pressProgress
-                        drawRect(containerColor, alpha = 1f - progress)
+                        // Upstream's resting pill fades over the first 0.15
+                        // of the press, as its glass comes in.
+                        val resting = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            dev.lelonio.square.ui.glass.morph.indicatorRestingAlpha(progress)
+                        } else {
+                            1f - progress
+                        }
+                        // Upstream's resting pill is the tint alone.
+                        if (surfaceBackdrop == null) drawRect(containerColor, alpha = resting)
                         drawRect(
                             indicatorColor ?: if (isLightTheme) Color.Black.copy(0.1f)
                             else Color.White.copy(0.1f),
-                            alpha = 1f - progress
+                            alpha = resting
                         )
                         drawRect(Color.Black.copy(alpha = 0.03f * progress))
                     }

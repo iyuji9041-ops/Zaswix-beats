@@ -15,14 +15,25 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 
 /** Public discographies are cached per artist; the private follow list is read afresh. */
-class FollowedReleases(private val api: SpotifyApi, private val directory: File) {
+class FollowedReleases(
+    private val api: SpotifyApi,
+    private val directory: File,
+    private val gateway: Gateway? = null,
+) {
     data class Result(val albums: List<AlbumDto>, val artistCount: Int, val failedArtists: Int)
 
     @Serializable
     private data class Entry(val savedAt: Long, val albums: List<AlbumDto>)
     private val json = Json { ignoreUnknownKeys = true }
 
-    suspend fun artists(): List<ArtistDto> {
+    /**
+     * Everyone the account follows: from the library through the gateway, which
+     * answers for anyone signed in, and the Web API only when it will not.
+     */
+    suspend fun artists(): List<ArtistDto> = gateway?.followedArtists() ?: webArtists()
+
+    /** The same, from the Web API alone: an application of the listener's own. */
+    suspend fun webArtists(): List<ArtistDto> {
         val gathered = mutableListOf<ArtistDto>()
         val cursors = mutableSetOf<String>()
         var after: String? = null
@@ -83,6 +94,8 @@ class FollowedReleases(private val api: SpotifyApi, private val directory: File)
      * the longest of them.
      */
     private suspend fun discography(id: String, cutoff: LocalDate): List<AlbumDto> {
+        // The web player's own discography first; the Web API after it.
+        gateway?.let { ownDiscography(it, id, cutoff) }?.let { return it }
         val albums = mutableListOf<AlbumDto>()
         for (group in listOf("album", "single")) {
             var offset = 0
@@ -93,6 +106,23 @@ class FollowedReleases(private val api: SpotifyApi, private val directory: File)
                 if (page.next == null || page.items.isEmpty() || oldest == null || oldest < cutoff) break
                 offset += page.items.size
                 check(offset < MAX_PER_GROUP) { "Artist album pages did not reach back a year" }
+            }
+        }
+        return albums.distinctBy { it.uri ?: it.id }
+    }
+
+    /** [discography] through the gateway; null when it will not answer. */
+    private suspend fun ownDiscography(gateway: Gateway, id: String, cutoff: LocalDate): List<AlbumDto>? {
+        val albums = mutableListOf<AlbumDto>()
+        for (shelf in listOf("Albums", "Singles")) {
+            var offset = 0
+            while (true) {
+                val page = gateway.discographyAlbums("spotify:artist:$id", shelf, offset, PAGE) ?: return null
+                albums += page
+                val oldest = page.lastOrNull()?.let { releaseDay(it.releaseDate) }
+                if (page.size < PAGE || oldest == null || oldest < cutoff) break
+                offset += page.size
+                if (offset >= MAX_PER_GROUP) break
             }
         }
         return albums.distinctBy { it.uri ?: it.id }
