@@ -616,8 +616,6 @@ class DownloadQueue(
             .onFailure { android.util.Log.i("SquareDownloads", "lyrics for $trackUri: $it") }
     }
 
-    private val lyricsJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-
     private suspend fun keepRemainingExtras(trackUri: String) {
         runCatching {
             val track = store.trackOf(trackUri)
